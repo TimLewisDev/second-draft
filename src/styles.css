@@ -212,6 +212,7 @@ input.chapter-title { padding: 6px 10px; margin-left: -11px; width: calc(100% + 
 .diff { font: 17px/1.5 var(--page); overflow-wrap: anywhere; }
 del { color: var(--bad); text-decoration-thickness: 2px; }
 ins { color: var(--good); font-weight: 600; text-underline-offset: 3px; }
+del + ins { margin-left: .25em; }
 .accept-all { display: grid; gap: 6px; }
 .empty { color: var(--soft); padding: 8px 0; }
 .links { display: grid; gap: 8px; }
