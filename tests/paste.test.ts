@@ -226,6 +226,19 @@ test('characters that copying swaps or hides do not matter', () => {
   }
 })
 
+test('an answer that Safari takes for a web address is read as text', () => {
+  const j = repeatsJob(book, tale, null)
+  // What `new URL` does on an iPad: capitals go from the first word, and the rest is encoded.
+  const asAddress = (s: string) => s.replace(/^\w+/, (w) => w.toLowerCase()).replace(/:([^]*)/, (_, rest) => `:${encodeURIComponent(rest).replace(/%2C/g, ',')}`)
+  const answer = said.map((g, i) => `POINT: 1:${i + 1} | ${g} It’s 100% “so”, naïve.`).join('\n')
+  expect(asAddress(answer)).toMatch(/^point:%201%3A1%20%7C%20\S+$/)
+  expect(takePoints(j, asAddress(answer), book, tale)).toEqual(takePoints(j, answer, book, tale))
+  expect(Object.values(takePoints(j, asAddress(answer), book, tale).read).slice(0, 6)).toEqual(said.map((g) => [`${g} It’s 100% “so”, naïve.`]))
+  expect(readInstructions(asAddress('Voice: keep it plain.\n\nNever cut the jokes, please.'), PROMPT)).toBe('Voice: keep it plain.\n\nNever cut the jokes, please.')
+  const repeats = 'OVERALL: Yes.\nREPEAT\nTHEME: Same\nPLACE: 1:1 | He could not bare it. | a\nPLACE: 2:1 | He could not bare it. | b'
+  expect(readRepeats(asAddress(repeats), PROMPT, [one, two], null).findings[0]!.passages).toEqual(readRepeats(repeats, PROMPT, [one, two], null).findings[0]!.passages)
+})
+
 test('hidden separators in the book itself do not hide its paragraphs', () => {
   for (const c of ['\u2028', '\u2029', '\r', '\n', '\v', '\u0085', '\n<', '\n\n']) {
     for (const every of [1, 2, 3]) {

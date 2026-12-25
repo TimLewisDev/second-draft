@@ -197,7 +197,7 @@ export function takePoints(j: PasteJob, answer: string, book: Book, all: Chapter
   const prompt = j.prompts[j.at]!
   // In "POINT 2:14 | ..." the 2 is a chapter, and not the number of the point.
   const found = lines(check(answer, prompt).replace(/\bPOINT\s+(?=\d+\s*:\s*\d)/g, 'POINT: '), ['POINT']).map((l) => l[1])
-  if (!found.length) throw /^\W*(MATCH|OVERALL|EDIT)\b/m.test(answer) ? new FriendlyError(OTHER) : new LayoutError(WRONG)
+  if (!found.length) throw /^\W*(MATCH|OVERALL|EDIT)\b/m.test(tidy(answer)) ? new FriendlyError(OTHER) : new LayoutError(WRONG)
   if (addedBefore(found, new Set(Object.values(book.read ?? {}).flat()))) throw new AlreadyAdded()
 
   const part = readPart(prompt)
@@ -585,9 +585,28 @@ export class AlreadyAdded extends FriendlyError {
 }
 const OTHER = 'This looks like the answer to a different message. Tap “Copy and open” again, send the new message in the chat, and copy the answer to that one.'
 
+/**
+ * Safari takes copied text that opens with a word and a colon, such as "POINT: 1:1", for a web
+ * address, and hands it over as `point:%201%3A1...` on one line. This turns it back into text.
+ */
+function fromAddress(s: string) {
+  const m = /^([a-z][a-z\d+.-]*):(\S*%(?:20|0A)\S*)$/i.exec(s.trim())
+  if (!m) return s
+  const rest = m[2]!.replace(/(?:%[\da-f]{2})+/gi, (codes) => {
+    try {
+      return decodeURIComponent(codes)
+    } catch {
+      return codes
+    }
+  })
+  const word = m[1]!
+  // The first word also loses its capitals.
+  return `${/^(point|match|overall|overview|edit)$/i.test(word) ? word.toUpperCase() : word[0]!.toUpperCase() + word.slice(1)}:${rest}`
+}
+
 /** Copying between apps can swap line endings and dividers for look-alikes, or add characters nobody can see. */
 const tidy = (s: string) =>
-  s
+  fromAddress(s)
     .replace(/\r\n?|[\u0085\u2028\u2029\v\f]/g, '\n')
     .replace(/[\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff\u00ad]/g, '')
     .replace(/[\uff5c\u2223\u2502\u01c0\u00a6]/g, '|')
