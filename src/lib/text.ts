@@ -35,7 +35,7 @@ const normalize = (s: string) =>
   s
     .replace(/[\u2018\u2019\u201b]/g, "'")
     .replace(/[\u201c\u201d]/g, '"')
-    .replace(/[\u00a0\u202f\n]/g, ' ')
+    .replace(/[\u00a0\u202f\u2028\u2029\u0085\n\r\v\t]/g, ' ')
     .replace(/[\u2010\u2011]/g, '-')
 
 function occurrences(haystack: string, needle: string) {

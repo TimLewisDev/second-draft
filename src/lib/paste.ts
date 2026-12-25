@@ -195,7 +195,8 @@ export function repeatsJob(book: Book, all: Chapter[], only: Chapter | null): Pa
 /** Reads what one part says. `read` is remembered with the book, so stopping loses nothing. */
 export function takePoints(j: PasteJob, answer: string, book: Book, all: Chapter[]): { job: PasteJob; read: Record<string, string[]> } {
   const prompt = j.prompts[j.at]!
-  const found = lines(check(answer, prompt), ['POINT']).map((l) => l[1])
+  // In "POINT 2:14 | ..." the 2 is a chapter, and not the number of the point.
+  const found = lines(check(answer, prompt).replace(/\bPOINT\s+(?=\d+\s*:\s*\d)/g, 'POINT: '), ['POINT']).map((l) => l[1])
   if (!found.length) throw /^\W*(MATCH|OVERALL|EDIT)\b/m.test(answer) ? new FriendlyError(OTHER) : new LayoutError(WRONG)
   if (addedBefore(found, new Set(Object.values(book.read ?? {}).flat()))) throw new AlreadyAdded()
 
@@ -214,31 +215,35 @@ export function takePoints(j: PasteJob, answer: string, book: Book, all: Chapter
       }),
     )
   let meant = pick(part)
+  const outside = pick(rest)
   const numbered = meant.filter((m) => m.length).length
   const words = inOrder(points.map((x) => x.gist), part)
-  if (words && numbered < points.length) {
-    // Where numbers are missing or wrong, the wording and the order still show what is meant.
-    meant = meant.map((m, i) => (m.length ? m : [words.places[i]!]))
-  }
-  if (words && numbered) {
+  if (words) {
     // The numbers can be sound and still count from the wrong chapter. Then the words disagree with them.
-    const byNumber = agreement(points, pick(part), part)
-    if (byNumber < words.score / 3) meant = words.places.map((p) => [p])
+    if (numbered && agreement(points, meant, part) < words.score / 3) meant = words.places.map((p) => [p])
+    // Where a number is missing or wrong, the wording and the order still show what is meant.
+    else meant = meant.map((m, i) => (m.length || outside[i]!.length ? m : [words.places[i]!]))
   }
-  if (!words && numbered < points.length * 0.75) {
-    const others = pick(rest)
-    const outside = others.filter((m) => m.length).length
-    if (outside > points.length / 2 && agreement(points, others, rest) >= FITS) {
+  const note = (chosen: Sent[][]) => chosen.forEach((m, i) => new Set(m).forEach((p) => p.gists.includes(points[i]!.gist) || p.gists.push(points[i]!.gist)))
+  const placed = meant.filter((m) => m.length).length
+  const known = outside.filter((m) => m.length).length
+  if (!placed) {
+    if (known > points.length / 2) {
       // A good answer to another message. Keep it, and stay on this one.
-      others.forEach((m, i) => m.forEach((p) => p.gists.push(points[i]!.gist)))
+      if (agreement(points, outside, rest) < FITS) throw new FriendlyError(OTHER)
+      note(outside)
       throw new AlreadyAdded(remember(book, all, rest.filter((p) => p.gists.length)))
     }
-    if (outside > points.length / 2) throw new FriendlyError(OTHER)
-    if (!j.asked) throw new LayoutError('The app could not tell which paragraphs this answer is about.')
+    throw new LayoutError(
+      'The app could not tell which paragraphs this answer is about.',
+      `${points.length} points read, the first for ${points[0]?.places.map(([c, n]) => `${c ?? '?'}:${n}`).join(', ') || 'no paragraph'}. This message holds ${part.length} paragraphs, from ${part[0]?.chapter}:${part[0]?.number} to ${part.at(-1)?.chapter}:${part.at(-1)?.number}.`,
+    )
   }
-  meant.forEach((m, i) => new Set(m).forEach((p) => p.gists.includes(points[i]!.gist) || p.gists.push(points[i]!.gist)))
-  if (!part.some((p) => p.gists.length)) throw new LayoutError(WRONG)
-  const read = remember(book, all, part)
+  // A few stray points are no reason to turn a good answer away. Ask once if most are lost.
+  if (placed + known < points.length / 2 && !j.asked) throw new LayoutError('Most of this answer does not say which paragraphs it is about.')
+  note(meant)
+  note(outside)
+  const read = remember(book, all, [...part, ...rest.filter((p) => p.gists.length)])
   return { read, job: afterPart(j, read, all) }
 }
 
@@ -264,13 +269,19 @@ interface Sent {
 function readPart(prompt: string): Sent[] {
   const out: Sent[] = []
   let chapter = 0
+  let inside = false
   for (const line of prompt.slice(prompt.indexOf('<manuscript>\n'), prompt.lastIndexOf('</manuscript>')).split('\n')) {
     const c = /^<chapter number="(\d+)"/.exec(line)
     if (c) chapter = Number(c[1])
-    const p = /^\[(?:\d+:)?(\d+)\] (.*)$/.exec(line)
-    if (p) out.push({ chapter, number: Number(p[1]), text: p[2]!, gists: [] })
+    if (c || line === '</chapter>') {
+      inside = !!c
+      continue
+    }
+    // [^] and not a dot: a book can hold other line separators, and a dot stops at those.
+    const p = /^\[(?:(\d+):)?(\d+)\] ([^]*)$/.exec(line)
+    if (p) out.push({ chapter: Number(p[1] ?? chapter), number: Number(p[2]), text: p[3]!, gists: [] })
     // The rest of a paragraph with a line break in it.
-    else if (out.length && line && !line.startsWith('<')) out.at(-1)!.text += `\n${line}`
+    else if (inside && out.length) out.at(-1)!.text += `\n${line}`
   }
   return out
 }
@@ -556,7 +567,12 @@ const unquote = (s: string) => {
 }
 
 /** The answer is there, but not laid out in a way the app can read. The chat app can put that right. */
-export class LayoutError extends FriendlyError {}
+export class LayoutError extends FriendlyError {
+  /** `detail` is for whoever has to work out what went wrong. */
+  constructor(message: string, readonly detail = '') {
+    super(message)
+  }
+}
 
 const WRONG = 'That does not look like the answer. In the chat, wait until it has finished writing, then tap Copy under the answer and come back.'
 

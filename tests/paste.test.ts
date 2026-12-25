@@ -177,6 +177,7 @@ test('understands the ways a chat app may write its points', () => {
     'POINT: He left home | Chapter 1, paragraph 1\nPOINT: She stayed | Chapter 1, paragraph 2\nPOINT: It rained | Ch 1 para 3',
     'POINT: He left home | 1:1 POINT: She stayed | 1:2 POINT: It rained | 1:3',
     'POINT: 1:1 | He left home\nPOINT: 1:2 | She stayed\nPOINT: 1:3 | It rained',
+    'POINT 1:1 | He left home\nPOINT 1:2 | She stayed\nPOINT 1:3 | It rained',
     'POINT: He left home | 1\nPOINT: She stayed | 2\nPOINT: It rained | 3',
   ]) {
     expect([...new Set(gists(answer))], answer).toEqual(three)
@@ -223,6 +224,26 @@ test('characters that copying swaps or hides do not matter', () => {
     const { read } = takePoints(j, said.map((g, i) => `POINT: ${g} ${bar} 1${colon}${i + 1}`).join(end), book, tale)
     expect(Object.values(read).slice(0, 6)).toEqual(said.map((g) => [g]))
   }
+})
+
+test('hidden separators in the book itself do not hide its paragraphs', () => {
+  for (const c of ['\u2028', '\u2029', '\r', '\n', '\v', '\u0085', '\n<', '\n\n']) {
+    for (const every of [1, 2, 3]) {
+      const odd = [make('1', ...story.map((t, i) => (i % every ? t : `${t.replace(' ', `${c} `)}${c}`))), tale[1]!]
+      const j = repeatsJob(book, odd, null)
+      const { read } = takePoints(j, said.map((g, i) => `POINT: 1:${i + 1} | ${g}`).join('\n'), book, odd)
+      // Every paragraph is remembered under its own exact words, so it is not read again.
+      expect(Object.values(read).slice(0, 6), JSON.stringify([c, every])).toEqual(said.map((g) => [g]))
+    }
+  }
+})
+
+test('numbers that exist in the book are always enough', () => {
+  // The summaries share no words with the text, and half of them belong to another message.
+  const long = [make('1', ...Array.from({ length: 12 }, (_, i) => words(`E${i}`))), make('2', ...Array.from({ length: 30 }, (_, i) => words(`F${i}`)))]
+  const j = repeatsJob(book, long, null)
+  const answer = [1, 2].flatMap((c) => Array.from({ length: 12 }, (_, i) => `POINT: ${c}:${i + 1} | Gist number ${c}-${i}`)).join('\n')
+  expect(takePoints(j, answer, book, long).job.at).toBe(1)
 })
 
 test('lost line breaks do not lose points', () => {

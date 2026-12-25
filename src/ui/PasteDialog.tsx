@@ -104,7 +104,7 @@ export function PasteDialog({ job, app, onApp, onCopied, onAnswer, onAsked, onSk
         return onCopied(false)
       }
       setError((e as Error).message)
-      setArrived(peek(text))
+      setArrived(`${peek(text)} ${e instanceof LayoutError ? e.detail : ''}`)
       setFix(e instanceof LayoutError ? 'offer' : null)
     }
   }
