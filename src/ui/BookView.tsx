@@ -365,8 +365,13 @@ export function BookView(props: Props) {
       finish(placeRewrite(f, paste.readDuplicateEdits(text, job, all, f)))
     } else if (job.kind === 'repeats') {
       if (job.round === 'read') {
-        const { job: next, read } = paste.takePoints(job, text, bookRef.current, all)
-        return updateBook({ paste: next, read })
+        try {
+          const { job: next, read } = paste.takePoints(job, text, bookRef.current, all)
+          return updateBook({ paste: next, read })
+        } catch (e) {
+          if (e instanceof paste.AlreadyAdded && e.read) updateBook({ read: e.read })
+          throw e
+        }
       }
       if (job.round === 'compare') {
         const next = paste.takeMatches(job, text, bookRef.current, all)

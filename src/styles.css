@@ -279,6 +279,8 @@ del + ins { margin-left: .25em; }
 .toast { bottom: calc(24px + env(safe-area-inset-bottom)); }
 .selection-bar ~ .toast { bottom: calc(84px + env(safe-area-inset-bottom)); }
 .update { top: calc(12px + env(safe-area-inset-top)); }
+.dialog .update { position: static; translate: none; max-width: none; box-shadow: none; background: var(--accent-wash); }
+.update span { flex: 1; }
 
 .dialog { width: min(560px, calc(100vw - 32px)); max-height: calc(100dvh - 48px); padding: 0; border: 0; border-radius: 16px; color: var(--text); background: var(--bar); box-shadow: 0 12px 48px rgb(0 0 0 / .35); }
 .dialog.wide { width: min(760px, calc(100vw - 32px)); }

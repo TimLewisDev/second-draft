@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
+import { VERSION } from './update'
 import { AlreadyAdded, CHAT_APPS, followUp, LayoutError, PASTE_LIMIT } from '../lib/paste'
 import type { ChatApp, PasteJob } from '../types'
-import { Dialog, Icon } from './common'
+import { Dialog, Icon, plural } from './common'
 
 const TITLES: Record<PasteJob['kind'], string> = {
   grammar: 'Spelling and grammar',
@@ -42,9 +43,9 @@ export function CopyAndOpen({ text, app, onCopied, className = 'primary big' }: 
   )
 }
 
-/** The start of a pasted answer, with characters that cannot be seen spelled out. */
+/** What a pasted answer looked like on arrival, with characters that cannot be seen spelled out. */
 const peek = (text: string) =>
-  text.trim().slice(0, 140).replace(/[\p{Cf}\p{Cc}\p{Zl}\p{Zp}]/gu, (c) => (c === '\n' ? ' ' : `‹${c.codePointAt(0)!.toString(16)}›`))
+  `What arrived: ${text.length.toLocaleString()} characters on ${plural(text.trim().split('\n').length, 'line')}, starting “${text.trim().slice(0, 140).replace(/[\p{Cf}\p{Cc}\p{Zl}\p{Zp}]/gu, (c) => (c === '\n' ? ' ' : `‹${c.codePointAt(0)!.toString(16)}›`))}” (app version ${VERSION})`
 
 interface Props {
   job: PasteJob
@@ -173,7 +174,7 @@ export function PasteDialog({ job, app, onApp, onCopied, onAnswer, onAsked, onSk
           )}
           {fix && mend && (
             <div className="mend">
-              <p className="quiet">What arrived starts with: {arrived}</p>
+              <p className="quiet">{arrived}</p>
               <h4>{name} can put this right</h4>
               <p>
                 Copy this short message. Go back to <strong>the same chat</strong>, paste it and send it. Then copy the new answer and tap <strong>Paste the answer</strong> again.

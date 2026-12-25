@@ -200,31 +200,52 @@ export function takePoints(j: PasteJob, answer: string, book: Book, all: Chapter
   if (addedBefore(found, new Set(Object.values(book.read ?? {}).flat()))) throw new AlreadyAdded()
 
   const part = readPart(prompt)
-  const chapters = new Set(part.map((p) => p.chapter))
-  const loose: string[] = []
-  let elsewhere = 0
-  for (const line of found) {
-    const { gist, places } = readPoint(line)
-    if (!gist) continue
-    const meant = places.flatMap(([c, n]) => {
-      const numbered = part.filter((p) => p.number === n && (c === null || c === p.chapter))
-      // A number without its chapter can fit several chapters, so go by the words.
-      return numbered.length > 1 ? best(gist, numbered, part) : numbered
-    })
-    if (!meant.length && places.some(([c]) => c !== null && !chapters.has(c))) elsewhere++
-    if (!meant.length) loose.push(gist)
-    for (const p of new Set(meant)) if (!p.gists.includes(gist)) p.gists.push(gist)
+  // The numbers may point outside this message, if the answer belongs to another one.
+  const rest = asSent(j, all).flatMap((c, i) =>
+    c ? docParagraphs(c.doc).flatMap((p): Sent[] => (p.text.trim() && !part.some((x) => x.chapter === i + 1 && x.number === p.number) ? [{ chapter: i + 1, number: p.number, text: p.text, gists: [] }] : [])) : [],
+  )
+  const points = found.map(readPoint).filter((x) => x.gist)
+  const pick = (from: Sent[]) =>
+    points.map(({ gist, places }) =>
+      places.flatMap(([c, n]) => {
+        const numbered = from.filter((p) => p.number === n && (c === null || c === p.chapter))
+        // A number without its chapter can fit several chapters, so go by the words.
+        return numbered.length > 1 ? best(gist, numbered, from) : numbered
+      }),
+    )
+  let meant = pick(part)
+  const numbered = meant.filter((m) => m.length).length
+  const words = inOrder(points.map((x) => x.gist), part)
+  if (words && numbered < points.length) {
+    // Where numbers are missing or wrong, the wording and the order still show what is meant.
+    meant = meant.map((m, i) => (m.length ? m : [words.places[i]!]))
   }
-  // Where the numbers are missing or wrong, the wording and the order still show what is meant.
-  const clear = !loose.length || inOrder(loose, part)
-  if (!clear && elsewhere > found.length / 2) throw new FriendlyError(OTHER)
-  if (!clear && loose.length > found.length / 4 && !j.asked) throw new LayoutError('ChatGPT left out the numbers that say which paragraphs it means.')
+  if (words && numbered) {
+    // The numbers can be sound and still count from the wrong chapter. Then the words disagree with them.
+    const byNumber = agreement(points, pick(part), part)
+    if (byNumber < words.score / 3) meant = words.places.map((p) => [p])
+  }
+  if (!words && numbered < points.length * 0.75) {
+    const others = pick(rest)
+    const outside = others.filter((m) => m.length).length
+    if (outside > points.length / 2 && agreement(points, others, rest) >= FITS) {
+      // A good answer to another message. Keep it, and stay on this one.
+      others.forEach((m, i) => m.forEach((p) => p.gists.push(points[i]!.gist)))
+      throw new AlreadyAdded(remember(book, all, rest.filter((p) => p.gists.length)))
+    }
+    if (outside > points.length / 2) throw new FriendlyError(OTHER)
+    if (!j.asked) throw new LayoutError('The app could not tell which paragraphs this answer is about.')
+  }
+  meant.forEach((m, i) => new Set(m).forEach((p) => p.gists.includes(points[i]!.gist) || p.gists.push(points[i]!.gist)))
   if (!part.some((p) => p.gists.length)) throw new LayoutError(WRONG)
-
-  // Forget paragraphs that are no longer in the book.
-  const now = new Set(all.flatMap((c) => docParagraphs(c.doc).map((p) => fingerprint(p.text))))
-  const read = Object.fromEntries([...Object.entries(book.read ?? {}), ...part.map((p) => [fingerprint(p.text), p.gists] as const)].filter(([k]) => now.has(k)))
+  const read = remember(book, all, part)
   return { read, job: afterPart(j, read, all) }
+}
+
+/** Adds what paragraphs say to the book's memory, and forgets paragraphs that are no longer in it. */
+function remember(book: Book, all: Chapter[], said: Sent[]): Record<string, string[]> {
+  const now = new Set(all.flatMap((c) => docParagraphs(c.doc).map((p) => fingerprint(p.text))))
+  return Object.fromEntries([...Object.entries(book.read ?? {}), ...said.map((p) => [fingerprint(p.text), p.gists] as const)].filter(([k]) => now.has(k)))
 }
 
 function afterPart(j: PasteJob, read: Record<string, string[]>, all: Chapter[]): PasteJob {
@@ -269,11 +290,23 @@ function best(gist: string, choices: Sent[], part: Sent[]) {
   return [choices.reduce((a, b) => (score[part.indexOf(b)]! > score[part.indexOf(a)]! ? b : a))]
 }
 
+/** How well summaries fit the paragraphs chosen for them, from 0 to 1. */
+function agreement(points: { gist: string }[], chosen: Sent[][], part: Sent[]) {
+  const all = part.map((p) => stems(p.text))
+  const scores = chosen.flatMap((m, i) => {
+    if (!m.length) return []
+    const score = fits(points[i]!.gist, part, all)
+    return [Math.max(...m.map((p) => score[part.indexOf(p)]!))]
+  })
+  return scores.length ? scores.reduce((a, b) => a + b, 0) / scores.length : 0
+}
+
 /**
- * Places summaries that came without numbers. They are written in reading order, so this finds the
- * path through the part that fits them best. Returns false, and places nothing, if they fit badly.
+ * Places summaries by their words alone. They are written in reading order, so this finds the path
+ * through the part that fits them best. Returns null if they fit badly.
  */
-function inOrder(gists: string[], part: Sent[]): boolean {
+function inOrder(gists: string[], part: Sent[]): { places: Sent[]; score: number } | null {
+  if (!gists.length || !part.length) return null
   const all = part.map((p) => stems(p.text))
   const score = gists.map((g) => fits(g, part, all))
   const sum: number[][] = []
@@ -289,12 +322,14 @@ function inOrder(gists: string[], part: Sent[]): boolean {
     }
   }
   let k = sum.at(-1)!.reduce((a, x, i, l) => (x > l[a]! ? i : a), 0)
-  if (sum.at(-1)![k]! / gists.length < FITS) return false
+  const mean = sum.at(-1)![k]! / gists.length
+  if (mean < FITS) return null
+  const places: Sent[] = []
   for (let i = gists.length - 1; i >= 0; i--) {
-    if (score[i]![k]! > 0 && !part[k]!.gists.includes(gists[i]!)) part[k]!.gists.push(gists[i]!)
+    places.unshift(part[k]!)
     k = from[i]![k]!
   }
-  return true
+  return { places, score: mean }
 }
 /** A real answer without its numbers scores about 0.4 here, and one about other pages far less. */
 const FITS = 0.2
@@ -489,8 +524,10 @@ type Line = [label: string, value: string]
 function lines(answer: string, labels: string[]): Line[] {
   const any = labels.join('|')
   const start = new RegExp(`^[\\s>*#\\d.)•-]*(${any})\\**\\s*\\d*\\**\\s*(?::\\**\\s*(.*))?$`, 'i')
-  // Copying can lose the line breaks, leaving every label on one line.
-  if (answer.trim().split('\n').length < 3) answer = answer.replace(new RegExp(`\\s+(?=(?:${any})\\b(?:\\s*\\d*\\s*:|\\s+(?:${any})\\b))`, 'g'), '\n')
+  // Copying can lose line breaks, so that one line runs into the next.
+  if (labels.length === 1 || answer.split('\n').length < 3) {
+    answer = answer.replace(new RegExp(`([\\p{L}\\p{N}.,;!?)\\]|])[ \\t]*(?=(?:${any})(?:\\s*\\d*\\s*:|\\s+(?:${any})\\b))`, 'gu'), '$1\n')
+  }
   const out: Line[] = []
   for (const raw of answer.split('\n')) {
     if (/^\s*(```.*|-{3,})\s*$/.test(raw)) continue
@@ -525,7 +562,8 @@ const WRONG = 'That does not look like the answer. In the chat, wait until it ha
 
 /** Not a mistake worth an error: the answer is safe, and the next message is waiting. */
 export class AlreadyAdded extends FriendlyError {
-  constructor() {
+  /** `read` holds anything new the answer said about other parts of the book. */
+  constructor(readonly read?: Record<string, string[]>) {
     super('That answer is already saved.')
   }
 }

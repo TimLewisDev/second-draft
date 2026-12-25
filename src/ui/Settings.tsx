@@ -1,8 +1,9 @@
-import { useState } from 'react'
+import { use, useState } from 'react'
 import { checkKey, MODELS } from '../lib/ai'
 import type { ModelChoice, Settings } from '../types'
 import { CHAT_APPS } from '../lib/paste'
 import { Dialog, Icon } from './common'
+import { UpdateContext, VERSION } from './update'
 
 interface Props {
   settings: Settings
@@ -112,6 +113,31 @@ interface Direction {
   onOpen: (id: string) => void
 }
 
+function Version() {
+  const { ready, check } = use(UpdateContext)
+  const [state, setState] = useState<'idle' | 'looking' | 'newest' | 'found' | 'offline'>('idle')
+  const look = async () => {
+    setState('looking')
+    setState(await check().then((found) => (found ? 'found' : 'newest'), () => 'offline' as const))
+  }
+  return (
+    <section>
+      <h3>About this app</h3>
+      <p>Version {VERSION}</p>
+      {!ready && (
+        <button disabled={state === 'looking'} onClick={() => void look()}>
+          {state === 'looking' ? 'Looking…' : 'Check for an update'}
+        </button>
+      )}
+      <p className="quiet" role="status">
+        {state === 'newest' && 'You have the newest version.'}
+        {state === 'found' && !ready && 'A new version is downloading. A button to switch to it will appear in a moment.'}
+        {state === 'offline' && 'Could not check. Make sure you are connected to the internet.'}
+      </p>
+    </section>
+  )
+}
+
 export function SettingsDialog({ settings, onChange, onClose, direction }: Props & { onClose: () => void; direction?: Direction }) {
   return (
     <Dialog title="Settings" onClose={onClose}>
@@ -161,6 +187,7 @@ export function SettingsDialog({ settings, onChange, onClose, direction }: Props
           . Nothing is sent until you tap a button that says so.
         </p>
       </section>
+      <Version />
     </Dialog>
   )
 }

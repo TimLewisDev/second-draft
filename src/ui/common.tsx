@@ -1,4 +1,5 @@
-import { type ReactNode, useEffect, useRef } from 'react'
+import { type ReactNode, use, useEffect, useRef } from 'react'
+import { UpdateContext } from './update'
 
 const PATHS = {
   back: 'M15 5l-7 7 7 7',
@@ -27,8 +28,22 @@ export function Icon({ name }: { name: keyof typeof PATHS }) {
   )
 }
 
+export function UpdateNotice() {
+  const { apply, later } = use(UpdateContext)
+  return (
+    <div className="update" role="status">
+      <span>A new version of Second Draft is ready.</span>
+      <button onClick={later}>Later</button>
+      <button className="primary" onClick={apply}>
+        Update now
+      </button>
+    </div>
+  )
+}
+
 export function Dialog({ title, onClose, children, wide }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
   const ref = useRef<HTMLDialogElement>(null)
+  const { ready } = use(UpdateContext)
   useEffect(() => {
     const d = ref.current!
     if (!d.open) d.showModal()
@@ -51,6 +66,8 @@ export function Dialog({ title, onClose, children, wide }: { title: string; onCl
             <Icon name="close" />
           </button>
         </header>
+        {/* An open dialog blocks everything behind it, so the notice is repeated here. */}
+        {ready && <UpdateNotice />}
         {children}
       </div>
     </dialog>

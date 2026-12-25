@@ -6,14 +6,17 @@ import type { ImportResult } from './lib/importer'
 import type { Book, Chapter, Settings } from './types'
 import { BookView } from './ui/BookView'
 import { ImportReview } from './ui/ImportReview'
+import { UpdateNotice } from './ui/common'
 import { Library } from './ui/Library'
 import { SettingsDialog } from './ui/Settings'
+import { type Update, UpdateContext } from './ui/update'
 
 type View = { name: 'library' } | { name: 'review'; result: ImportResult } | { name: 'book'; book: Book; chapters: Chapter[]; page?: 'direction' }
 
 const HOUR = 60 * 60 * 1000
 
 export function App() {
+  const update = useUpdate()
   const [view, setView] = useState<View>({ name: 'library' })
   const [settings, setSettings] = useState<Settings>(defaultSettings)
   const [showSettings, setShowSettings] = useState(false)
@@ -50,8 +53,8 @@ export function App() {
   }
 
   return (
-    <>
-      <UpdateNotice />
+    <UpdateContext value={update}>
+      {update.ready && <UpdateNotice />}
       {view.name === 'library' && (
         <Library onOpen={(b) => void open(b)} onImported={(result) => setView({ name: 'review', result })} onSettings={() => void listBooks().then(setBooks).then(() => setShowSettings(true))} />
       )}
@@ -75,13 +78,20 @@ export function App() {
           onClose={() => setShowSettings(false)}
         />
       )}
-    </>
+    </UpdateContext>
   )
 }
 
-/** Looks for a newer version from GitHub, and lets the author choose when to switch. */
-function UpdateNotice() {
+/** How long after opening a new version may still take over by itself. */
+const SETTLING = 20_000
+
+/**
+ * Looks for a newer version from GitHub. One that is ready as the app opens is used straight away,
+ * because everything is saved. Later on, the author chooses when to switch.
+ */
+function useUpdate(): Update {
   const registration = useRef<ServiceWorkerRegistration | undefined>(undefined)
+  const touched = useRef(false)
   const {
     needRefresh: [ready, setReady],
     updateServiceWorker,
@@ -91,24 +101,36 @@ function UpdateNotice() {
     },
   })
   useEffect(() => {
-    const check = () => {
+    const touch = () => {
+      touched.current = true
+    }
+    const look = () => {
       if (navigator.onLine && document.visibilityState === 'visible') registration.current?.update().catch(() => {})
     }
-    const timer = setInterval(check, HOUR)
-    document.addEventListener('visibilitychange', check)
+    const timer = setInterval(look, HOUR)
+    document.addEventListener('visibilitychange', look)
+    addEventListener('pointerdown', touch)
+    addEventListener('keydown', touch)
     return () => {
       clearInterval(timer)
-      document.removeEventListener('visibilitychange', check)
+      document.removeEventListener('visibilitychange', look)
+      removeEventListener('pointerdown', touch)
+      removeEventListener('keydown', touch)
     }
   }, [])
-  if (!ready) return null
-  return (
-    <div className="update" role="status">
-      <span>A new version of Second Draft is ready.</span>
-      <button onClick={() => setReady(false)}>Later</button>
-      <button className="primary" onClick={() => void updateServiceWorker(true)}>
-        Update now
-      </button>
-    </div>
-  )
+  const apply = () => void updateServiceWorker(true)
+  useEffect(() => {
+    if (ready && !touched.current && performance.now() < SETTLING) apply()
+  }, [ready])
+  return {
+    ready,
+    apply,
+    later: () => setReady(false),
+    check: async () => {
+      const r = await registration.current?.update()
+      const found = !!(r?.installing || r?.waiting)
+      if (r?.waiting) setReady(true)
+      return found
+    },
+  }
 }

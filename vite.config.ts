@@ -24,7 +24,11 @@ const contentSecurityPolicy = (): Plugin => ({
   ],
 })
 
+const built = new Date().toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'UTC' })
+const version = `${built}${process.env.GITHUB_SHA ? ` (${process.env.GITHUB_SHA.slice(0, 7)})` : ''}`
+
 export default defineConfig({
+  define: { __VERSION__: JSON.stringify(version) },
   // Relative paths work under https://<user>.github.io/<any-repository-name>/
   base: './',
   plugins: [

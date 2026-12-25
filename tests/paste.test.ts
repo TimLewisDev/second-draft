@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { askPrompt, followUp, LayoutError, asSent, duplicateJob, editJob, opinionJob, opinionMessages, PASTE_LIMIT, readDuplicateEdits, readEdits, readInstructions, readOpinion, readRepeats, repeatMessages, renew, repeatsJob, skipPart, takeMatches, takePoints, takeReaderNotes } from '../src/lib/paste'
+import { AlreadyAdded, askPrompt, followUp, LayoutError, asSent, duplicateJob, editJob, opinionJob, opinionMessages, PASTE_LIMIT, readDuplicateEdits, readEdits, readInstructions, readOpinion, readRepeats, repeatMessages, renew, repeatsJob, skipPart, takeMatches, takePoints, takeReaderNotes } from '../src/lib/paste'
 import type { Book, Chapter, Repetition } from '../src/types'
 import { p } from './helpers'
 
@@ -184,7 +184,7 @@ test('understands the ways a chat app may write its points', () => {
   expect(gists('POINT: Two years pass in 1990 | 1:2-4, 6')).toEqual(Array(4).fill('Two years pass in 1990'))
   expect(() => gists('POINT: He left home\nPOINT: She stayed')).toThrow(/which paragraphs/)
   expect(() => gists('MATCH: 1, 2')).toThrow(/different message/)
-  expect(() => gists('POINT: He left home | 9:1')).toThrow(/different message/)
+  expect(() => gists('POINT: He left home | 9:1')).toThrow(LayoutError)
 
 })
 
@@ -211,7 +211,7 @@ const said = ['The frozen harbour stopped every boat', 'An aunt sold bread from 
 
 test('an answer without its numbers is placed by its words and order', () => {
   const j = repeatsJob(book, tale, null)
-  for (const line of [(g: string) => `POINT: ${g}`, (g: string) => `POINT: ${g} |`, (g: string, i: number) => `POINT: ${g} | 9:${i + 1}`]) {
+  for (const line of [(g: string) => `POINT: ${g}`, (g: string) => `POINT: ${g} |`, (g: string, i: number) => `POINT: ${g} | 9:${i + 1}`, (g: string, i: number) => `POINT: ${g} | 2:${i + 1}`]) {
     const { read } = takePoints(j, said.map(line).join('\n'), book, tale)
     expect(Object.values(read).slice(0, 6)).toEqual(said.map((g) => [g]))
   }
@@ -222,6 +222,26 @@ test('characters that copying swaps or hides do not matter', () => {
   for (const [colon, bar, end] of [[':\u2060', '|', '\r'], ['\u2236', '\uff5c', '\u2028'], ['\ua789', '\u2502', '\r\n']]) {
     const { read } = takePoints(j, said.map((g, i) => `POINT: ${g} ${bar} 1${colon}${i + 1}`).join(end), book, tale)
     expect(Object.values(read).slice(0, 6)).toEqual(said.map((g) => [g]))
+  }
+})
+
+test('lost line breaks do not lose points', () => {
+  const j = repeatsJob(book, tale, null)
+  for (const line of [(g: string, i: number) => `POINT: ${g} | 1:${i + 1}`, (g: string, i: number) => `POINT: 1:${i + 1} | ${g}`]) {
+    const { read } = takePoints(j, said.map(line).join(''), book, tale)
+    expect(Object.values(read).slice(0, 6)).toEqual(said.map((g) => [g]))
+  }
+})
+
+test('a good answer to another message is kept', () => {
+  const j = { ...repeatsJob(book, [tale[1]!, tale[0]!], null) }
+  const at = j.prompts.findIndex((x) => x.includes('D0 '))
+  try {
+    takePoints({ ...j, at }, said.map((g, i) => `POINT: 2:${i + 1} | ${g}`).join('\n'), book, [tale[1]!, tale[0]!])
+    expect.fail()
+  } catch (e) {
+    expect(e).toBeInstanceOf(AlreadyAdded)
+    expect(Object.values((e as AlreadyAdded).read!)).toEqual(said.map((g) => [g]))
   }
 })
 
