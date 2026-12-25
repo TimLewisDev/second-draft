@@ -9,7 +9,7 @@ import { ImportReview } from './ui/ImportReview'
 import { Library } from './ui/Library'
 import { SettingsDialog } from './ui/Settings'
 
-type View = { name: 'library' } | { name: 'review'; result: ImportResult } | { name: 'book'; book: Book; chapters: Chapter[] }
+type View = { name: 'library' } | { name: 'review'; result: ImportResult } | { name: 'book'; book: Book; chapters: Chapter[]; page?: 'direction' }
 
 const HOUR = 60 * 60 * 1000
 
@@ -17,6 +17,7 @@ export function App() {
   const [view, setView] = useState<View>({ name: 'library' })
   const [settings, setSettings] = useState<Settings>(defaultSettings)
   const [showSettings, setShowSettings] = useState(false)
+  const [books, setBooks] = useState<Book[]>([])
 
   useEffect(() => void loadSettings().then(setSettings), [])
   // The iPad may close this app while the author is in ChatGPT. Go straight back to where they were.
@@ -34,9 +35,9 @@ export function App() {
     void saveSettings(s)
   }
 
-  const open = async (book: Book) => {
+  const open = async (book: Book, page?: 'direction') => {
     const chapters = await loadChapters(book)
-    setView({ name: 'book', book, chapters })
+    setView({ name: 'book', book, chapters, page })
   }
 
   const save = async (title: string, author: string, drafts: Draft[]) => {
@@ -52,15 +53,28 @@ export function App() {
     <>
       <UpdateNotice />
       {view.name === 'library' && (
-        <Library onOpen={(b) => void open(b)} onImported={(result) => setView({ name: 'review', result })} onSettings={() => setShowSettings(true)} />
+        <Library onOpen={(b) => void open(b)} onImported={(result) => setView({ name: 'review', result })} onSettings={() => void listBooks().then(setBooks).then(() => setShowSettings(true))} />
       )}
       {view.name === 'review' && (
         <ImportReview result={view.result} onCancel={() => setView({ name: 'library' })} onSave={(t, a, d) => void save(t, a, d)} />
       )}
       {view.name === 'book' && (
-        <BookView key={view.book.id} book={view.book} chapters={view.chapters} settings={settings} onSettings={changeSettings} onExit={() => setView({ name: 'library' })} />
+        <BookView key={view.book.id} book={view.book} page={view.page} chapters={view.chapters} settings={settings} onSettings={changeSettings} onExit={() => setView({ name: 'library' })} />
       )}
-      {showSettings && <SettingsDialog settings={settings} onChange={changeSettings} onClose={() => setShowSettings(false)} />}
+      {showSettings && (
+        <SettingsDialog
+          settings={settings}
+          onChange={changeSettings}
+          direction={{
+            books,
+            onOpen: (id) => {
+              setShowSettings(false)
+              void open(books.find((b) => b.id === id)!, 'direction')
+            },
+          }}
+          onClose={() => setShowSettings(false)}
+        />
+      )}
     </>
   )
 }

@@ -96,42 +96,81 @@ test('grammar suggestions can be accepted, kept, undone and accepted together', 
   expect(sent[0].messages[0].content[0].text).toContain('[1] My grandfather kept a shed')
 })
 
-test('repeated ideas link to their place, and a change can be suggested there', async ({ page }) => {
-  await fakeClaude(page, [
-    () => ({
-      overall: 'One idea comes back.',
-      findings: [
-        {
-          theme: 'Objects hold memories',
-          explanation: 'Both say the same.',
-          advice: 'Keep the letters.',
-          importance: 'high',
-          passages: [
-            { chapter: 1, paragraph: 3, quote: 'we hold on to things because we are afraid of forgetting', note: 'First statement' },
-            { chapter: 2, paragraph: 3, quote: 'people keep objects because they fear losing their memories', note: 'Said again' },
-          ],
-        },
+const twins = {
+  overall: 'One idea comes back.',
+  findings: [
+    {
+      theme: 'Objects hold memories',
+      explanation: 'Both say the same.',
+      advice: 'Keep the letters.',
+      importance: 'high',
+      passages: [
+        { chapter: 1, paragraph: 3, quote: 'we hold on to things because we are afraid of forgetting', note: 'First' },
+        { chapter: 2, paragraph: 3, quote: 'people keep objects because they fear losing their memories', note: 'Again' },
       ],
-    }),
-    (task) => {
-      expect(task).toContain('Keep the letters.')
-      return { edits: [edit(3, 'It struck me then that people keep objects because they fear losing their memories. An old', 'An old')] }
     },
-  ])
+    {
+      theme: 'A broken clock is right twice a day',
+      explanation: 'The same saying.',
+      advice: 'Keep both.',
+      importance: 'low',
+      passages: [
+        { chapter: 1, paragraph: 2, quote: 'a broken clock was still right twice a day', note: 'First' },
+        { chapter: 3, paragraph: 3, quote: 'a broken clock is right twice a day', note: 'Again' },
+      ],
+    },
+  ],
+}
+const findDuplicates = async (page: Page) => {
   await openSample(page)
   await show(page, 'Editor')
-  await page.getByRole('button', { name: /Find repeated ideas/ }).click()
+  await page.getByRole('button', { name: /Find duplicate paragraphs/ }).click()
   await connect(page)
-  await page.getByRole('button', { name: 'Whole book' }).click()
-  await page.getByRole('button', { name: 'Look for repeats' }).click()
+  await page.getByRole('button', { name: 'Look for duplicates' }).click()
   await expect(page.getByRole('heading', { name: 'Objects hold memories' })).toBeVisible()
-  await page.getByRole('button', { name: /people keep objects/ }).click()
-  await expect(page.getByRole('heading', { name: 'Chapter 2: The Letters' })).toBeVisible()
-  await expect(page.locator('.hl.active')).toHaveText('people keep objects because they fear losing their memories')
-  await page.getByRole('button', { name: 'Suggest a change here' }).nth(1).click()
-  await page.getByRole('button', { name: 'Accept', exact: true }).click()
-  await expect(manuscript(page)).not.toContainText('fear losing')
-  await expect(manuscript(page)).toContainText('An old letter is never just paper.')
+}
+
+test('duplicates are highlighted, and can be fixed, undone or kept', async ({ page }) => {
+  await fakeClaude(page, [() => twins])
+  await findDuplicates(page)
+  await expect(page.locator('.dup')).toHaveCount(2)
+  await expect(page.locator('.dup.active')).toContainText('we hold on to things')
+  await expect(page.getByText('2 of 2 duplicates left to decide')).toBeVisible()
+
+  await page.getByRole('button', { name: 'Yes, fix this duplicate' }).click()
+  await page.getByRole('button', { name: 'Keep this one, remove the other' }).nth(1).click()
+  await expect(page.getByRole('heading', { name: 'A broken clock is right twice a day' })).toBeVisible()
+  await expect(manuscript(page)).not.toContainText('we hold on to things')
+  await page.getByRole('button', { name: 'Undo' }).last().click()
+  await expect(manuscript(page)).toContainText('we hold on to things')
+  await expect(page.getByRole('heading', { name: 'Objects hold memories' })).toBeVisible()
+
+  await page.getByRole('button', { name: 'No, keep them all' }).click()
+  await page.getByRole('button', { name: 'No, keep them all' }).click()
+  await expect(page.getByText('You have been through them all.')).toBeVisible()
+  await expect(page.locator('.dup')).toHaveCount(0)
+  await expect(manuscript(page)).toContainText('we hold on to things')
+})
+
+test('a duplicate can be talked over, then settled', async ({ page }) => {
+  const sent = await fakeClaude(page, [
+    () => twins,
+    () => 'The second one is stronger.',
+    (task) => {
+      expect(task).toContain('The second one is stronger.')
+      return { edits: [{ chapter: 1, ...edit(3, 'I have come to think that we hold on to things because we are afraid of forgetting. The clocks', 'The clocks') }] }
+    },
+  ])
+  await findDuplicates(page)
+  await page.getByRole('button', { name: 'Talk it over' }).click()
+  await page.getByRole('button', { name: 'Which one is stronger?' }).click()
+  await expect(page.getByText('The second one is stronger.')).toBeVisible()
+  expect(JSON.stringify(sent[1])).toContain('Objects hold memories')
+  await page.getByRole('button', { name: 'Suggest the change' }).click()
+  await page.getByRole('button', { name: 'Use this change' }).click()
+  await expect(page.getByRole('heading', { name: 'A broken clock is right twice a day' })).toBeVisible()
+  await expect(manuscript(page)).not.toContainText('afraid of forgetting')
+  await expect(manuscript(page)).toContainText('The clocks were not clocks to him.')
 })
 
 test('the opinion and a conversation come back', async ({ page }) => {
@@ -211,12 +250,12 @@ async function fakeChatGPT(page: Page, context: import('@playwright/test').Brows
   const copied = () => page.evaluate(() => localStorage.getItem('clip')!)
   return {
     copied,
-    async carry(answer: string) {
+    async carry(answer: string | ((prompt: string) => string)) {
       const opened = page.waitForEvent('popup')
       await page.getByRole('link', { name: 'Copy and open ChatGPT' }).click()
       await (await opened).close()
       const prompt = await copied()
-      await page.evaluate((a) => localStorage.setItem('clip', a), answer)
+      await page.evaluate((a) => localStorage.setItem('clip', a), typeof answer === 'string' ? answer : answer(prompt))
       return prompt
     },
   }
@@ -250,24 +289,76 @@ test('a free ChatGPT account can suggest corrections by copy and paste', async (
   await expect(manuscript(page)).toContainText('could not bear to throw away')
 })
 
-test('notes can be brought over from ChatGPT and are used afterwards', async ({ page, context }) => {
+test('editorial direction comes from ChatGPT, can be refined, and guides what follows', async ({ page, context }) => {
   const chat = await fakeChatGPT(page, context)
   await openSample(page)
-  await show(page, 'Editor')
-  await page.getByRole('button', { name: /Tell your editor how you like to work/ }).click()
-  await page.getByRole('button', { name: 'Bring my notes from ChatGPT' }).click()
+  await page.getByRole('button', { name: 'Settings' }).click()
+  await page.getByRole('dialog').getByRole('button', { name: /No instructions yet/ }).click()
+  await page.getByRole('button', { name: 'Bring my instructions from ChatGPT' }).click()
   expect(await chat.carry('```\nKeep British spelling. Never cut the clocks.\n```')).toContain('Using your memory of me')
   await page.getByRole('button', { name: 'Paste the answer' }).click()
-  await expect(page.getByLabel('What should your editor know?')).toHaveValue('Keep British spelling. Never cut the clocks.')
+  await expect(page.getByRole('textbox', { name: 'Editorial direction', exact: true })).toHaveValue('Keep British spelling. Never cut the clocks.')
+
+  // Not set up yet, so the app asks how to get help first.
+  await page.getByRole('button', { name: 'Suggest a new version' }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Use ChatGPT' }).click()
   await page.getByRole('button', { name: 'Close', exact: true }).click()
-  await page.getByRole('button', { name: /Find repeated ideas/ }).click()
-  await page.getByRole('button', { name: 'Use ChatGPT' }).click()
-  await page.getByRole('button', { name: 'Whole book' }).click()
-  await page.getByRole('button', { name: 'Look for repeats' }).click()
+  await page.getByLabel('What would you like different?').fill('Be firmer')
+  await page.getByRole('button', { name: 'Suggest a new version' }).click()
+  expect(await chat.carry('```\nAlways keep British spelling. Never cut the clocks.\n```')).toContain('Be firmer')
+  await page.getByRole('button', { name: 'Paste the answer' }).click()
+  await page.getByRole('button', { name: 'Use this version' }).click()
+  await expect(page.getByRole('textbox', { name: 'Editorial direction', exact: true })).toHaveValue('Always keep British spelling. Never cut the clocks.')
+
+  await page.getByRole('button', { name: 'Back to all help' }).click()
+  await page.getByRole('button', { name: /Find duplicate paragraphs/ }).click()
+  await page.getByRole('button', { name: 'Look for duplicates' }).click()
   const prompt = await chat.carry(
     'OVERALL: One idea returns.\n\nREPEAT\nTHEME: Objects hold memories\nEXPLANATION: The same point.\nADVICE: Keep one.\nIMPORTANCE: high\nPLACE: 1:3 | we hold on to things because we are afraid of forgetting | first\nPLACE: 2:3 | people keep objects because they fear losing their memories | again',
   )
-  expect(prompt).toContain('Never cut the clocks.')
+  expect(prompt).toContain('Always keep British spelling.')
   await page.getByRole('button', { name: 'Paste the answer' }).click()
   await expect(page.getByRole('heading', { name: 'Objects hold memories' })).toBeVisible()
+
+  await page.getByRole('button', { name: 'Talk it over in ChatGPT' }).click()
+  expect(await chat.carry('EDIT\nPARAGRAPH: 2:3\nORIGINAL: It struck me then that people keep objects because they fear losing their memories. An old\nREPLACEMENT: An old\nKIND: repetition\nWHY: Said before.')).toContain('write it up')
+  await page.getByRole('button', { name: 'Paste the answer' }).click()
+  await page.getByRole('button', { name: 'Use this change' }).click()
+  await expect(page.getByText('You have been through them all.')).toBeVisible()
+})
+
+test('a long book goes across to a free account in parts, and keeps its place', async ({ page, context }) => {
+  const chat = await fakeChatGPT(page, context)
+  await page.goto('/')
+  const filler = 'and the days went by in much the same way as before '.repeat(12)
+  const text = [1, 2, 3].map((c) => `# Chapter ${c}\n\n${Array.from({ length: 20 }, (_, i) => `Scene ${c}-${i + 1} ${filler}`).join('\n\n')}`).join('\n\n')
+  await page.locator('input[type=file]').first().setInputFiles({ name: 'long.md', mimeType: 'text/markdown', buffer: Buffer.from(text) })
+  await page.getByRole('button', { name: 'Save my book' }).click()
+  await show(page, 'Editor')
+  await page.getByRole('button', { name: /Find duplicate paragraphs/ }).click()
+  await page.getByRole('button', { name: 'Use ChatGPT' }).click()
+  await expect(page.getByText(/Takes \d short messages/)).toBeVisible()
+  await page.getByRole('button', { name: 'Look for duplicates' }).click()
+  const dialog = page.getByRole('dialog')
+  const step = async () => (await dialog.getByText(/Message \d+ of \d+/).textContent())!.match(/\d+/g)!.map(Number) as [number, number]
+  const [, count] = await step()
+  expect(count).toBeGreaterThan(3)
+  for (let i = 1; i <= count - 2; i++) {
+    expect((await step())[0]).toBe(i)
+    await chat.carry((prompt) => [...prompt.matchAll(/^\[(\d+)\] Scene (\d)-(\d+)/gm)].map((m) => `POINT: Scene ${m[2]}-${m[3]} | ${m[2]}:${m[1]}`).join('\n'))
+    await page.getByRole('button', { name: 'Paste the answer' }).click()
+    if (i === 1) {
+      await expect(dialog.getByText('Message 2 of')).toBeVisible()
+      await dialog.getByRole('button', { name: 'Carry on later' }).click()
+      await page.getByRole('button', { name: 'Continue' }).click()
+    }
+  }
+  await expect(dialog).toContainText('compares what every part says')
+  await chat.carry('MATCH: 1, 41')
+  await page.getByRole('button', { name: 'Paste the answer' }).click()
+  await expect(dialog).toContainText('Last one.')
+  expect(await chat.carry('OVERALL: One scene returns.\nREPEAT\nTHEME: The same days\nEXPLANATION: Same.\nADVICE: Cut one.\nIMPORTANCE: high\nPLACE: 1:1 | Scene 1-1 and the days went by | a\nPLACE: 3:1 | Scene 3-1 and the days went by | b')).toContain('Scene 3-1 and')
+  await page.getByRole('button', { name: 'Paste the answer' }).click()
+  await expect(page.getByRole('heading', { name: 'The same days' })).toBeVisible()
+  await expect(page.locator('.dup.active')).toContainText('Scene 1-1')
 })

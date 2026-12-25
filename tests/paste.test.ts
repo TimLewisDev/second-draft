@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest'
-import { editJob, opinionJob, PASTE_LIMIT, readEdits, readNotes, readOpinion, readRepeats, repeatsJob } from '../src/lib/paste'
-import type { Book, Chapter } from '../src/types'
+import { askPrompt, asSent, duplicateJob, editJob, opinionJob, opinionMessages, PASTE_LIMIT, readDuplicateEdits, readEdits, readInstructions, readOpinion, readRepeats, repeatMessages, repeatsJob, takeMatches, takePoints, takeReaderNotes } from '../src/lib/paste'
+import type { Book, Chapter, Repetition } from '../src/types'
 import { p } from './helpers'
 
 const make = (id: string, ...text: string[]): Chapter => ({ id, bookId: 'b', title: `Title ${id}`, doc: { type: 'doc', content: text.map((t) => p(t)) }, updatedAt: 0, suggestions: [] })
@@ -51,7 +51,7 @@ test('says what went wrong', () => {
   expect(() => readEdits('  ', PROMPT, one, 'grammar')).toThrow(/nothing to paste/)
   expect(() => readEdits(PROMPT, PROMPT, one, 'grammar')).toThrow(/the question, not the answer/)
   expect(() => readEdits('A shopping list', PROMPT, one, 'grammar')).toThrow(/does not look like/)
-  expect(() => readNotes('NOTHING REMEMBERED', PROMPT)).toThrow(/does not remember/)
+  expect(() => readInstructions('NOTHING REMEMBERED', PROMPT)).toThrow(/does not remember/)
 })
 
 test('reads repeats and opinions', () => {
@@ -79,6 +79,83 @@ test('long chapters go across in parts that cover every paragraph once', () => {
 
 test('refuses what a free account cannot hold', () => {
   const huge = make('1', 'word '.repeat(PASTE_LIMIT + 1))
-  expect(() => opinionJob(book, [huge])).toThrow(/free account/)
+  expect(() => askPrompt(book, [huge], null, 'Why?')).toThrow(/free account/)
   expect(repeatsJob(book, [one, two], null).prompts).toHaveLength(1)
+})
+
+// 40 paragraphs of 300 words over two chapters: too long for one message.
+const words = (name: string) => `${name} ${'word '.repeat(299)}`.trim()
+const big = [1, 2].map((c) => make(String(c), ...Array.from({ length: 20 }, (_, i) => words(`C${c}P${i + 1}`))))
+
+test('a long book is read in parts, compared, then checked in full', () => {
+  let j = repeatsJob(book, big, null)
+  expect(j.prompts).toHaveLength(repeatMessages(book, big))
+  const reading = j.prompts.slice(0, -2)
+  expect(reading.length).toBeGreaterThan(2)
+  for (const c of [1, 2]) for (let i = 1; i <= 20; i++) expect(reading.filter((x) => x.includes(`C${c}P${i} `))).toHaveLength(1)
+  for (const x of reading) expect(x.split(/\s+/).length).toBeLessThan(PASTE_LIMIT + 500)
+
+  let current = book
+  let first = ''
+  while (j.round === 'read') {
+    // Each part's answer names the paragraphs in that part only.
+    const answer = [...j.prompts[j.at]!.matchAll(/^\[(\d+)\] C(\d)P/gm)].map((m) => `POINT: Gist ${m[2]}-${m[1]} | ${m[2]}:${m[1]}`).join('\n')
+    if (first) expect(() => takePoints(j, first, current, big)).toThrow(/does not look like/)
+    first ||= answer
+    const r = takePoints(j, answer, current, big)
+    current = { ...current, read: r.read }
+    j = r.job
+  }
+  expect(j.points).toHaveLength(40)
+  expect(j.prompts[j.at]).toContain('22. Gist 2-2')
+  expect(takeMatches(j, 'NO MATCHES', current, big)).toBeNull()
+
+  const last = takeMatches(j, '```\nMATCH: 1, 22\nMATCH: 5\n```', current, big)!
+  const prompt = last.prompts[last.at]!
+  expect(last.at).toBe(last.prompts.length - 1)
+  expect(prompt).toContain('- 1:1, 2:2')
+  expect(prompt).toContain('C2P2 word')
+  expect(prompt).not.toContain('C2P3')
+
+  // The chapters have changed places since the message was written.
+  const moved = [big[1]!, big[0]!]
+  const report = readRepeats('OVERALL: Yes.\nREPEAT\nTHEME: Same\nIMPORTANCE: high\nPLACE: 1:1 | C1P1 word word | a\nPLACE: 2:2 | C2P2 word word | b', prompt, asSent(last, moved), null)
+  expect(report.findings[0]!.passages.map((x) => [x.chapterId, x.paragraph])).toEqual([['1', 1], ['2', 2]])
+
+  // Looking again only reads what is new.
+  expect(repeatsJob(current, big, null).round).toBe('compare')
+  const edited = [big[0]!, make('2', ...Array.from({ length: 20 }, (_, i) => words(i === 4 ? 'New' : `C2P${i + 1}`)))]
+  const again = repeatsJob(current, edited, null)
+  expect(again.prompts).toHaveLength(3)
+  expect(again.prompts[0]).toContain('[5] New')
+  expect(again.prompts[0]).not.toContain('C2P4')
+})
+
+test('too many matches for one message are left for the next look', () => {
+  const points = big.flatMap((c) => c.doc.content!.map((_, i) => ({ gist: 'g', passages: [{ chapterId: c.id, paragraph: i + 1, quote: `C${c.id}P${i + 1} word`, note: '' }] })))
+  const j = { ...repeatsJob(book, big, null), round: 'compare' as const, points }
+  const answer = Array.from({ length: 20 }, (_, i) => `MATCH: ${i + 1}, ${i + 21}`).join('\n')
+  const r = takeMatches({ ...j, at: j.prompts.length - 2, prompts: j.prompts.map((x) => x || PROMPT) }, answer, book, big)!
+  expect(r.more).toBe(true)
+  expect(r.prompts.at(-1)!.split(/\s+/).length).toBeLessThan(PASTE_LIMIT + 900)
+})
+
+test('an opinion on a long book is built from notes on each part', () => {
+  let j = opinionJob(book, big)
+  expect(j.prompts).toHaveLength(opinionMessages(big))
+  const notes = (n: number) => `Note ${n}. ` + 'It works well here and there. '.repeat(5)
+  for (let n = 1; j.at < j.prompts.length - 1; n++) {
+    if (n > 1) expect(() => takeReaderNotes(j, notes(n - 1), book)).toThrow(/does not look like/)
+    j = takeReaderNotes(j, notes(n), book)
+  }
+  expect(j.prompts.at(-1)).toContain('Note 1.')
+  expect(j.prompts.at(-1)).toContain('OVERVIEW:')
+})
+
+test('a duplicate can be talked over and its changes read back', () => {
+  const f: Repetition = { id: 'f', theme: 'Endurance', explanation: '', advice: '', importance: 'high', passages: [{ chapterId: '1', paragraph: 1, quote: 'He could not bare it.', note: '' }, { chapterId: '2', paragraph: 1, quote: 'He could not stand it.', note: '' }] }
+  const j = duplicateJob(book, [one, two], f, 'discuss')
+  expect(j.prompts[0]).toContain('write it up')
+  const [placed] = readDuplicateEdits('EDIT\nPARAGRAPH: 2:1\nORIGINAL: He could not stand it.\nREPLACEMENT: (delete)\nKIND: repetition\nWHY: Said before.', j, [two, one], f)
+  expect(placed).toMatchObject({ chapterId: '2', found: [{ paragraph: 1, replacement: '', findingId: 'f' }] })
 })

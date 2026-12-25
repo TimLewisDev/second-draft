@@ -13,6 +13,8 @@
   --accent-fill: light-dark(#b85200, #b85200);
   --accent-wash: light-dark(#fdeedd, #44301c);
   --mark: light-dark(#ffe2b8, #6b4517);
+  --twin: light-dark(#dcebfb, #1f3a57);
+  --twin-line: light-dark(#2b6cb0, #7fb5ee);
   --bad: light-dark(#b3261e, #ff8a80);
   --good: light-dark(#1c6b39, #7bd89a);
   --ui: -apple-system, system-ui, 'Segoe UI', Roboto, sans-serif;
@@ -162,6 +164,9 @@ input.chapter-title { padding: 6px 10px; margin-left: -11px; width: calc(100% + 
 .manuscript hr::before { content: '* * *'; color: var(--soft); }
 .hl { background: var(--mark); border-radius: 2px; }
 .hl.active { box-shadow: 0 0 0 2px var(--mark), 0 3px 0 1px var(--accent); }
+/* Duplicates are blue with a dotted line, so they never look like suggested corrections. */
+.dup { background: var(--twin); border-radius: 2px; cursor: pointer; }
+.dup.active { text-decoration: underline dotted var(--twin-line) 2px; text-underline-offset: 4px; background: light-dark(#c3dcf8, #28507a); }
 .toolbar {
   position: sticky; top: -16px; z-index: 2; display: flex; flex-wrap: wrap; gap: 4px; align-items: center;
   margin: 0 -14px 20px; padding: 6px; border: 1px solid var(--line); border-radius: 12px; background: var(--bar); font: 16px var(--ui);
@@ -190,7 +195,7 @@ input.chapter-title { padding: 6px 10px; margin-left: -11px; width: calc(100% + 
 .pulse { width: 10px; height: 10px; flex: none; border-radius: 50%; background: var(--accent); animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .25; } }
 .lead { font-size: 19px; font-weight: 600; }
-.tasks, .cards, .links, .passages { list-style: none; padding: 0; }
+.tasks, .cards, .links { list-style: none; padding: 0; }
 .tasks { border-radius: 12px; background: var(--surface); overflow: hidden; }
 .tasks li + li { border-top: 1px solid var(--line); }
 .tasks button, .waiting { width: 100%; display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; padding: 14px; border-radius: 0; background: none; text-align: left; }
@@ -220,15 +225,32 @@ del + ins { margin-left: .25em; }
 .links .badge { margin-left: auto; }
 .report { display: grid; gap: 12px; }
 .report ul, .report ol { padding-left: 22px; display: grid; gap: 8px; }
-.report .passages { padding: 0; gap: 14px; }
 .finding { display: grid; gap: 10px; padding: 14px; border-radius: 12px; background: var(--surface); }
 .finding h4 { margin: -8px 0 0; }
-.finding.done { opacity: .7; }
 .finding > button { justify-self: start; }
-.passages li { display: grid; gap: 6px; justify-items: start; padding-left: 12px; border-left: 3px solid var(--mark); }
-.passages li > button:first-child { display: grid; justify-items: start; gap: 2px; padding: 0; background: none; color: var(--text); font-weight: 400; text-align: left; }
-.passages q { font-family: var(--page); }
-.passages span { color: var(--soft); font-size: 15px; }
+/* Going through duplicates */
+.finding .kind { display: block; margin-bottom: 8px; }
+.twins { list-style: none; padding: 0 !important; display: grid; gap: 12px; }
+.twins li { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; justify-items: start; }
+.twin { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: 4px; padding: 12px 14px; background: var(--twin); color: var(--text); font-weight: 400; text-align: left; }
+.twin .words { font-family: var(--page); font-size: 16px; }
+.twin .see { color: var(--twin-line); font-size: 15px; font-weight: 600; }
+.choices { display: grid; gap: 10px; }
+.finding > .choices > button, .finding .choices > button { width: 100%; }
+.changes, .change, .talk { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.change { padding-top: 10px; border-top: 1px solid var(--line); }
+.change .row button { flex: 1; }
+.talk form { display: flex; gap: 8px; align-items: flex-end; }
+.talk .turn.user { max-width: 92%; }
+.pager { justify-content: space-between; }
+.direction { font-size: 16px; line-height: 1.5; }
+.suggested { white-space: pre-wrap; }
+.panel-body > .way { flex-shrink: 0; }
+.plain-card { background: var(--surface); }
+.clamp { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.links button .icon { margin-left: auto; }
+.links button > span { min-width: 0; display: grid; }
+
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .chapter-note > button { padding: 0; background: none; font-weight: 600; text-align: left; }
 .ask { display: flex; flex-direction: column; gap: 14px; flex: 1 0 auto; }

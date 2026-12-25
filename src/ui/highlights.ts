@@ -7,6 +7,7 @@ export interface Mark {
   from: number
   to: number
   active: boolean
+  kind?: 'dup'
 }
 
 const key = new PluginKey<DecorationSet>('highlights')
@@ -27,15 +28,18 @@ export const Highlights = Extension.create<{ onPick: (id: string) => void }>({
             if (!marks) return old.map(tr.mapping, tr.doc)
             return DecorationSet.create(
               tr.doc,
-              marks.map((m) => Decoration.inline(m.from, m.to, { class: m.active ? 'hl active' : 'hl' }, { id: m.id })),
+              marks.map((m) => Decoration.inline(m.from, m.to, { class: `${m.kind ?? 'hl'}${m.active ? ' active' : ''}` }, { id: m.id })),
             )
           },
         },
         props: {
           decorations: (state) => key.getState(state),
           handleClick(view, pos) {
-            const hit = key.getState(view.state)?.find(pos, pos)[0]
-            if (hit) onPick((hit.spec as { id: string }).id)
+            // A suggested change sits on top of a duplicate's highlight, so it wins.
+            const hits = key.getState(view.state)?.find(pos, pos) ?? []
+            const id = (d: Decoration) => (d.spec as { id: string }).id
+            const hit = hits.find((d) => !id(d).startsWith('dup:')) ?? hits[0]
+            if (hit) onPick(id(hit))
             return false
           },
         },

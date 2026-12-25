@@ -4,7 +4,8 @@ An iPad app for reading, editing and refining a book with an AI editor. It works
 
 - **Opens your book** from Pages, Word, Markdown or plain text, and finds the chapters for you.
 - **Fixes spelling and grammar** as suggestions you accept or turn down one by one.
-- **Finds repeated ideas**, including paragraphs that make the same point in different words.
+- **Finds duplicate paragraphs** that more or less say the same thing, highlights them, and lets you fix, keep or talk over each one.
+- **Follows your editorial direction**, a page of standing instructions for each book that you can write, refine, or bring over from ChatGPT.
 - **Gives an editor's opinion** of the whole book, and answers questions about it.
 - **Saves back** to a Word file that Pages opens.
 
@@ -22,7 +23,7 @@ When a new version is published, the app offers an **Update now** button. Your b
 |---|---|---|
 | What you need | A free ChatGPT or Claude account | A paid key from [platform.claude.com](https://platform.claude.com/settings/keys) |
 | How it works | The app writes the message. You paste it into the chat, and paste the answer back | Automatic |
-| How much it reads | About 6,000 words at a time | The whole book |
+| How much it reads | About 6,000 words at a time. Longer books go across in parts, then everything is compared together | The whole book |
 
 A free chat account cannot be connected directly, because [Anthropic](https://code.claude.com/docs/en/legal-and-compliance) does not allow it and [OpenAI](https://help.openai.com/en/articles/20001542-using-your-chatgpt-plan-in-other-apps-and-sites) offers plan use in other apps only to Plus and Pro.
 

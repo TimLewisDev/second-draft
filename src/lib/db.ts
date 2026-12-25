@@ -1,5 +1,5 @@
 import { type DBSchema, type IDBPDatabase, openDB } from 'idb'
-import type { Book, Chapter, Settings, Snapshot } from '../types'
+import type { Book, Chapter, Repetition, Settings, Snapshot } from '../types'
 
 interface Schema extends DBSchema {
   books: { key: string; value: Book }
@@ -36,7 +36,14 @@ export async function saveSettings(s: Settings) {
 }
 
 export async function listBooks(): Promise<Book[]> {
-  return (await (await connect()).getAll('books')).sort((a, b) => b.updatedAt - a.updatedAt)
+  return (await (await connect()).getAll('books')).map(upgradeBook).sort((a, b) => b.updatedAt - a.updatedAt)
+}
+
+/** The first version marked a repeated idea as "done" instead of recording what was decided. */
+export function upgradeBook(book: Book): Book {
+  if (!book.repetition) return book
+  const findings = book.repetition.findings.map(({ done, ...f }: Repetition & { done?: boolean }) => (done && !f.status ? { ...f, status: 'kept' as const } : f))
+  return { ...book, repetition: { ...book.repetition, findings } }
 }
 
 export async function saveBook(book: Book) {

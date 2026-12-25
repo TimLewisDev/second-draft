@@ -1,7 +1,8 @@
-import type { Book, Chapter, ChatApp, EditSource, PasteJob } from '../types'
+import type { Book, Chapter, ChatApp, EditSource, Passage, PasteJob, Repetition } from '../types'
 import * as ai from './ai'
+import { live } from './duplicates'
 import { FriendlyError } from './importer'
-import { countWords, docWords } from './text'
+import { countWords, docParagraphs, docWords } from './text'
 
 /*
  * Works with a free ChatGPT or Claude account. Neither company lets another app sign in to a
@@ -16,6 +17,9 @@ export const CHAT_APPS: Record<ChatApp, { name: string; url: string }> = {
 /** Free chat accounts hold about 12 pages, and the answer has to fit as well. */
 export const PASTE_LIMIT = 6000
 const PASTE_PART = 1800
+/** Leaves room for the instructions around each part. */
+const ROUND_PART = 5000
+export const ROUNDS_LIMIT = 100_000
 
 // Plain labelled lines, because a stray quote mark in the manuscript would break JSON.
 const LAYOUT = `Reply with one code block and nothing else, so it can be copied with one tap. Use exactly these labels, in English, one per line, and never break a value across lines.`
@@ -30,6 +34,18 @@ KIND: spelling, grammar, punctuation, clarity, wordiness, repetition, flow or wo
 WHY: one short plain sentence
 
 If nothing needs changing, write only NO CHANGES in the code block.`
+
+const PLACED_LAYOUT = EDIT_LAYOUT.replace('PARAGRAPH: the paragraph number', 'PARAGRAPH: chapter:paragraph, for example 2:14')
+
+const POINTS_LAYOUT = `${LAYOUT} One line per point:
+
+POINT: what is said | every paragraph that says it, as chapter:paragraph, such as 2:14, 2:17`
+
+const MATCH_LAYOUT = `${LAYOUT} One line per match:
+
+MATCH: the numbers of the matching points, such as 3, 17
+
+If nothing matches, write only NO MATCHES in the code block.`
 
 const REPEAT_LAYOUT = `${LAYOUT} Start with:
 
@@ -51,18 +67,18 @@ STRENGTH: something specific that works (three to five of these)
 PRIORITY: the change to make, in under ten words | why it matters and how to go about it | chapter numbers, such as 1, 3 (three to six of these, most important first)
 CHAPTER: chapter number | what it does, in one sentence | the most useful thing to know about it`
 
-const NOTES_PROMPT = (title: string) => `I am moving my book${title ? `, "${title}",` : ''} to a separate editing app, and I want its editor to know what you already know about how I like to work.
+const INSTRUCTIONS_PROMPT = `I am moving my book to a separate editing app, and I want its editor to follow the way I already like to work with you.
 
-Using your memory of me and our past conversations, write notes for a new editor. Cover only what helps with editing my book:
-- What the book is, who it is for, and how it should sound
-- How I like suggestions to be made, and how much you should change
+Using your memory of me and our past conversations, write my editing instructions for that editor. Cover only what helps with editing my writing:
+- What I am writing, who it is for, and how it should sound
+- How I like suggestions to be made, and how much should be changed
 - Spelling, punctuation and formatting I prefer
 - Words, phrases, passages or ideas I want kept, and things I have asked you not to do
-- Decisions we have already made about the book, and anything left unfinished
+- Decisions we have already made, and anything left unfinished
 
-Leave out anything personal that an editor does not need. Do not guess: if you do not remember something, leave it out, and if you remember nothing about my book, say only NOTHING REMEMBERED.
+Leave out anything personal that an editor does not need. Do not guess: if you do not remember something, leave it out, and if you remember nothing about my writing, say only NOTHING REMEMBERED.
 
-Reply with the notes in one code block and nothing else, in plain short sentences, under 400 words.`
+Reply with the instructions in one code block and nothing else, in plain short sentences, under 400 words.`
 
 const compose = (book: Book, chapters: Chapter[], numbers: number[], task: string, layout: string, only?: Set<number>) =>
   `${ai.persona(book)}\n\n${ai.manuscript(chapters, numbers, only)}\n\n${task}\n\n${layout}`
@@ -78,11 +94,11 @@ const job = (kind: PasteJob['kind'], chapterId: string | null, prompts: string[]
 })
 
 const tooLong = (chapters: Chapter[]) => {
-  if (chapters.reduce((n, c) => n + docWords(c.doc), 0) > PASTE_LIMIT)
+  if (total(chapters) > PASTE_LIMIT)
     throw new FriendlyError(`A free account can read about ${PASTE_LIMIT.toLocaleString()} words at a time, and this is longer. Choose “This chapter”, or connect a Claude key in Settings to read it all at once.`)
 }
 
-export const notesJob = (book: Book) => job('notes', null, [NOTES_PROMPT(/^untitled/i.test(book.title) ? '' : book.title)])
+export const instructionsJob = () => job('instructions', null, [INSTRUCTIONS_PROMPT])
 
 export function editJob(book: Book, all: Chapter[], chapter: Chapter, source: 'grammar' | 'improve') {
   const n = all.indexOf(chapter) + 1
@@ -96,15 +112,202 @@ export function requestJob(book: Book, all: Chapter[], chapter: Chapter, paragra
   return job('request', chapter.id, [compose(book, [chapter], [all.indexOf(chapter) + 1], ai.requestTask(paragraphs, passage, wish), EDIT_LAYOUT, near)])
 }
 
-export function repeatsJob(book: Book, all: Chapter[], only: Chapter | null) {
-  const chapters = only ? [only] : all
-  tooLong(chapters)
-  return job('repeats', only?.id ?? null, [compose(book, chapters, chapters.map((c) => all.indexOf(c) + 1), ai.REPEATS_TASK, REPEAT_LAYOUT)])
+export const directionJob = (book: Book, all: Chapter[], wish: string) =>
+  job('direction', null, [`${ai.persona({ ...book, notes: '' })}\n\n${ai.openingOf(all, PASTE_LIMIT - 1500)}\n\n${ai.directionTask(book.notes, wish)}\n\nReply with the complete new direction in one code block and nothing else, so it can be copied with one tap.`])
+
+// --- Long books -------------------------------------------------------------------
+
+/*
+ * A free account cannot hold a long book, so it is read in parts. Comparing every part with every
+ * other would take far too many messages. Instead each part comes back as a line per paragraph, the
+ * lines are compared together, and only the likely matches are read again in full.
+ */
+
+const total = (chapters: Chapter[]) => chapters.reduce((n, c) => n + docWords(c.doc), 0)
+const fingerprint = (text: string) => {
+  let a = 0xdeadbeef
+  let b = 0x41c6ce57
+  for (let i = 0; i < text.length; i++) {
+    a = Math.imul(a ^ text.charCodeAt(i), 2654435761)
+    b = Math.imul(b ^ text.charCodeAt(i), 1597334677)
+  }
+  return (a >>> 0).toString(36) + (b >>> 0).toString(36)
 }
 
-export function opinionJob(book: Book, all: Chapter[]) {
-  tooLong(all)
-  return job('opinion', null, [compose(book, all, all.map((_, i) => i + 1), ai.OPINION_TASK, OPINION_LAYOUT)])
+type Part = { chapter: Chapter; only: Set<number> }[]
+
+/** Splits chapters into messages, sharing one between short chapters. */
+function parts(chapters: Chapter[], skip: (text: string) => boolean = () => false): Part[] {
+  const out: Part[] = []
+  let room = 0
+  for (const chapter of chapters) {
+    const text = docParagraphs(chapter.doc)
+    for (const piece of ai.splitWork(chapter, ROUND_PART)) {
+      const only = new Set([...piece].filter((i) => text[i - 1]!.text.trim() && !skip(text[i - 1]!.text)))
+      if (!only.size) continue
+      const words = [...only].reduce((n, i) => n + countWords(text[i - 1]!.text), 0)
+      if (words > room) {
+        out.push([])
+        room = ROUND_PART
+      }
+      out.at(-1)!.push({ chapter, only })
+      room -= words
+    }
+  }
+  return out
+}
+
+const partText = (part: Part, all: Chapter[]) => `<manuscript>\n${part.map((x) => ai.chapterText(x.chapter, all.indexOf(x.chapter) + 1, x.only)).join('\n\n')}\n</manuscript>`
+
+const unread = (book: Book, chapters: Chapter[]) => parts(chapters, (text) => !!book.read?.[fingerprint(text)])
+
+/** How many messages a search for duplicates takes. */
+export const repeatMessages = (book: Book, chapters: Chapter[]) => (total(chapters) <= PASTE_LIMIT ? 1 : unread(book, chapters).length + 2)
+
+/** How many messages an opinion on the whole book takes. */
+export const opinionMessages = (all: Chapter[]) => (total(all) <= PASTE_LIMIT ? 1 : parts(all).length + 1)
+
+const checkRounds = (chapters: Chapter[]) => {
+  if (total(chapters) > ROUNDS_LIMIT)
+    throw new FriendlyError(`This is more than ${ROUNDS_LIMIT.toLocaleString()} words, which is too much to carry across by hand. Work on one chapter at a time, or connect a Claude key in Settings to read the whole book at once.`)
+}
+
+export function repeatsJob(book: Book, all: Chapter[], only: Chapter | null): PasteJob {
+  const chapters = only ? [only] : all
+  if (total(chapters) <= PASTE_LIMIT) {
+    return job('repeats', only?.id ?? null, [compose(book, chapters, chapters.map((c) => all.indexOf(c) + 1), ai.REPEATS_TASK, REPEAT_LAYOUT)])
+  }
+  checkRounds(chapters)
+  const prompts = unread(book, chapters).map((part) => `${ai.persona(book)}\n\n${partText(part, all)}\n\n${ai.POINTS_TASK}\n\n${POINTS_LAYOUT}`)
+  // The last two messages depend on the answers to these, so they are written later.
+  const j: PasteJob = { ...job('repeats', only?.id ?? null, [...prompts, '', '']), round: 'read', order: all.map((c) => c.id) }
+  return prompts.length ? j : toCompare(j, book.read ?? {}, all)
+}
+
+/** Reads what one part says. `read` is remembered with the book, so stopping loses nothing. */
+export function takePoints(j: PasteJob, answer: string, book: Book, all: Chapter[]): { job: PasteJob; read: Record<string, string[]> } {
+  const prompt = j.prompts[j.at]!
+  const found = lines(check(answer, prompt), ['POINT']).map((l) => cells(l[1]))
+  // Go by the words in the message itself, since the chapter may have been edited since.
+  const sent = new Map<string, string[]>()
+  const prints: { text: string; gists: string[] }[] = []
+  let chapter = 0
+  for (const line of prompt.slice(prompt.indexOf('<manuscript>\n'), prompt.lastIndexOf('</manuscript>')).split('\n')) {
+    const c = /^<chapter number="(\d+)"/.exec(line)
+    if (c) chapter = Number(c[1])
+    const p = /^\[(\d+)\] (.*)$/.exec(line)
+    if (!p) {
+      // The rest of a paragraph with a line break in it.
+      if (prints.length && line && !line.startsWith('<')) prints.at(-1)!.text += `\n${line}`
+      continue
+    }
+    const gists: string[] = []
+    sent.set(`${chapter}:${p[1]}`, gists)
+    prints.push({ text: p[2]!, gists })
+  }
+  for (const [gist = '', ...rest] of found) {
+    for (const m of rest.join(' ').matchAll(/(\d+)\s*:\s*(\d+)/g)) if (gist) sent.get(`${Number(m[1])}:${Number(m[2])}`)?.push(gist)
+  }
+  if (!prints.some((p) => p.gists.length)) throw new FriendlyError(WRONG)
+  // Forget paragraphs that are no longer in the book.
+  const now = new Set(all.flatMap((c) => docParagraphs(c.doc).map((p) => fingerprint(p.text))))
+  const read = Object.fromEntries([...Object.entries(book.read ?? {}), ...prints.map((p) => [fingerprint(p.text), p.gists] as const)].filter(([k]) => now.has(k)))
+  const next = { ...j, at: j.at + 1, copied: false }
+  return { read, job: next.at < j.prompts.length - 2 ? next : toCompare(next, read, all) }
+}
+
+function toCompare(j: PasteJob, read: Record<string, string[]>, all: Chapter[]): PasteJob {
+  const points: NonNullable<PasteJob['points']> = []
+  for (const c of all) {
+    if (j.chapterId && c.id !== j.chapterId) continue
+    const byGist = new Map<string, Passage[]>()
+    for (const p of docParagraphs(c.doc)) {
+      for (const gist of read[fingerprint(p.text)] ?? []) {
+        if (!byGist.has(gist)) byGist.set(gist, [])
+        byGist.get(gist)!.push({ chapterId: c.id, paragraph: p.number, quote: opening(p.text), note: gist })
+      }
+    }
+    for (const [gist, passages] of byGist) points.push({ gist, passages })
+  }
+  const list = points.map((p, i) => `${i + 1}. ${p.gist}${p.passages.length > 1 ? ` (said in ${p.passages.length} paragraphs)` : ''}`).join('\n')
+  const prompt = `${ai.MATCH_TASK} A point that is already said in several paragraphs can be a match by itself.\n\n<points>\n${list}\n</points>\n\n${MATCH_LAYOUT}`
+  return { ...j, round: 'compare', points, prompts: [...j.prompts.slice(0, -2), prompt, ''] }
+}
+
+const opening = (text: string) => (text.length <= 200 ? text : text.slice(0, text.lastIndexOf(' ', 200)))
+
+/** Turns the likely matches into a last message that shows them in full, or null if there were none. */
+export function takeMatches(j: PasteJob, answer: string, book: Book, all: Chapter[]): PasteJob | null {
+  const text = check(answer, j.prompts[j.at]!)
+  const found = lines(text, ['MATCH'])
+  if (!found.length && !/no matches/i.test(text)) throw new FriendlyError(WRONG)
+  let room = PASTE_LIMIT
+  let more = false
+  const shown = new Map<Chapter, Set<number>>()
+  const matches: string[] = []
+  for (const [, numbers] of found) {
+    const places = new Map<string, { chapter: Chapter; number: number; words: number }>()
+    for (const n of numbers.match(/\d+/g) ?? []) {
+      for (const p of j.points![Number(n) - 1]?.passages ?? []) {
+        const l = live(all, p)
+        if (l) places.set(`${j.order!.indexOf(l.chapter.id) + 1}:${l.paragraph.number}`, { chapter: l.chapter, number: l.paragraph.number, words: countWords(l.paragraph.text) })
+      }
+    }
+    if (places.size < 2) continue
+    const fresh = [...places.values()].filter((x) => !shown.get(x.chapter)?.has(x.number))
+    const words = fresh.reduce((n, x) => n + x.words, 0)
+    if (words > room) {
+      more = true
+      continue
+    }
+    room -= words
+    for (const x of fresh) shown.set(x.chapter, (shown.get(x.chapter) ?? new Set()).add(x.number))
+    matches.push(`- ${[...places.keys()].join(', ')}`)
+  }
+  if (!matches.length) return null
+  const chapters = all.filter((c) => shown.has(c))
+  const manuscript = chapters.map((c) => ai.chapterText(c, j.order!.indexOf(c.id) + 1, shown.get(c))).join('\n\n')
+  const prompt = `${ai.persona(book)}\n\n<manuscript>\n${manuscript}\n</manuscript>\n\n${ai.CHECK_TASK}\n\nThe likely matches, as chapter:paragraph:\n${matches.join('\n')}\n\n${REPEAT_LAYOUT}`
+  return { ...j, round: 'check', more, points: undefined, at: j.at + 1, copied: false, prompts: [...j.prompts.slice(0, -1), prompt] }
+}
+
+/** The chapters as they were numbered when the messages were written. */
+export const asSent = (j: PasteJob, all: Chapter[]): (Chapter | undefined)[] => (j.order ? j.order.map((id) => all.find((c) => c.id === id)) : all)
+
+/** Keeps the notes on one part, and asks for the opinion itself after the last. */
+export function takeReaderNotes(j: PasteJob, answer: string, book: Book): PasteJob {
+  const text = check(answer, j.prompts[j.at]!).replace(/^\s*```.*$/gm, '').trim()
+  // Pasting the part before again is an easy slip.
+  if (countWords(text) < 15 || text === j.readerNotes!.at(-1)) throw new FriendlyError(WRONG)
+  const readerNotes = [...j.readerNotes!, text]
+  const next = { ...j, readerNotes, at: j.at + 1, copied: false }
+  if (next.at === j.prompts.length - 1) {
+    const notes = readerNotes.map((n, i) => `<part number="${i + 1}">\n${n}\n</part>`).join('\n\n')
+    const prompt = `${ai.persona(book)}\n\nYou have read this whole book, a part at a time. These are the notes you made:\n\n${notes}\n\n${ai.OPINION_TASK}\n\n${OPINION_LAYOUT}`
+    next.prompts = [...j.prompts.slice(0, -1), prompt]
+  }
+  return next
+}
+
+/** Asks for a rewrite, or for a conversation that ends in one. */
+export function duplicateJob(book: Book, all: Chapter[], f: Repetition, kind: 'rewrite' | 'discuss'): PasteJob {
+  const { places, chapters, numbers, about } = ai.duplicateContext(all, f)
+  // The neighbours are enough for context, and keep the message short.
+  const near = (c: Chapter) => new Set(places.filter((x) => x.chapter.id === c.id).flatMap((x) => [-3, -2, -1, 0, 1, 2, 3].map((d) => x.paragraph.number + d)))
+  const text = chapters.map((c, i) => ai.chapterText(c, numbers[i]!, near(c))).join('\n\n')
+  const start = `${ai.persona(book)}\n\n<manuscript>\n${text}\n</manuscript>\n\n`
+  const task =
+    kind === 'rewrite'
+      ? `${ai.rewriteTask(about, f.turns ?? [])}\n\n${PLACED_LAYOUT}`
+      : `${ai.discussGuide(about)} Begin with your own view in a few sentences, then ask me what I think.\n\nOnly when I write "write it up", stop talking and do this instead: ${ai.rewriteTask('settle it the way we agreed.', [])}\n\n${PLACED_LAYOUT}`
+  return { ...job(kind, null, [start + task]), findingId: f.id, order: all.map((c) => c.id) }
+}
+
+export function opinionJob(book: Book, all: Chapter[]): PasteJob {
+  if (total(all) <= PASTE_LIMIT) return job('opinion', null, [compose(book, all, all.map((_, i) => i + 1), ai.OPINION_TASK, OPINION_LAYOUT)])
+  checkRounds(all)
+  const prompts = parts(all).map((part) => `${ai.persona(book)}\n\n${partText(part, all)}\n\n${ai.READER_TASK}\n\nReply with the notes in one code block and nothing else, so they can be copied with one tap.`)
+  return { ...job('opinion', null, [...prompts, '']), readerNotes: [], order: all.map((c) => c.id) }
 }
 
 /** A question to talk over in the chat app itself. Nothing needs to come back. */
@@ -161,21 +364,21 @@ function check(answer: string, prompt: string) {
 
 const KINDS = ai.Edits.shape.edits.element.shape.kind.options
 
-export function readEdits(answer: string, prompt: string, chapter: Chapter, source: EditSource) {
+function parseEdits(answer: string, prompt: string) {
   const text = check(answer, prompt)
   const found = groups(lines(text, ['EDIT', 'PARAGRAPH', 'ORIGINAL', 'REPLACEMENT', 'KIND', 'WHY']), 'EDIT')
   if (!found.length) {
     if (/no changes/i.test(text)) return []
     throw new FriendlyError(WRONG)
   }
-  const edits = found.flatMap((g) => {
+  return found.flatMap((g) => {
     const replacement = unquote(value(g, 'REPLACEMENT'))
     const kind = value(g, 'KIND').toLowerCase()
     // A missing replacement is a cut-off answer, not a request to delete.
     if (!value(g, 'ORIGINAL') || !replacement) return []
     return [
       {
-        paragraph: number(value(g, 'PARAGRAPH')) || 0,
+        where: (value(g, 'PARAGRAPH').match(/\d+/g) ?? []).map(Number),
         original: unquote(value(g, 'ORIGINAL')),
         replacement: /^\(?delete\)?\.?$/i.test(replacement) ? '' : replacement,
         kind: KINDS.find((k) => kind.startsWith(k)) ?? ('clarity' as const),
@@ -183,10 +386,22 @@ export function readEdits(answer: string, prompt: string, chapter: Chapter, sour
       },
     ]
   })
-  return ai.toSuggestions(chapter, source, edits)
 }
 
-export function readRepeats(answer: string, prompt: string, all: Chapter[], only: Chapter | null) {
+export const readEdits = (answer: string, prompt: string, chapter: Chapter, source: EditSource) =>
+  ai.toSuggestions(chapter, source, parseEdits(answer, prompt).map(({ where, ...e }) => ({ ...e, paragraph: where.at(-1) ?? 0 })))
+
+export function readDuplicateEdits(answer: string, j: PasteJob, all: Chapter[], f: Repetition) {
+  const edits = parseEdits(answer, j.prompts[0]!).map(({ where, ...e }) => ({
+    ...e,
+    // Chapters may have moved since the message was written.
+    chapter: all.findIndex((c) => c.id === j.order![(where[0] ?? 0) - 1]) + 1,
+    paragraph: where[1] ?? 0,
+  }))
+  return ai.toPlaced(all, f, edits)
+}
+
+export function readRepeats(answer: string, prompt: string, all: (Chapter | undefined)[], only: Chapter | null) {
   const found = lines(check(answer, prompt), ['OVERALL', 'REPEAT', 'THEME', 'EXPLANATION', 'ADVICE', 'IMPORTANCE', 'PLACE'])
   if (!value(found, 'OVERALL')) throw new FriendlyError(WRONG)
   const findings = groups(found, 'REPEAT').map((g) => ({
@@ -205,7 +420,7 @@ export function readRepeats(answer: string, prompt: string, all: Chapter[], only
   return ai.toRepetition({ overall: value(found, 'OVERALL'), findings }, all, only)
 }
 
-export function readOpinion(answer: string, prompt: string, all: Chapter[]) {
+export function readOpinion(answer: string, prompt: string, all: (Chapter | undefined)[]) {
   const found = lines(check(answer, prompt), ['OVERVIEW', 'STRENGTH', 'PRIORITY', 'CHAPTER'])
   if (!value(found, 'OVERVIEW')) throw new FriendlyError(WRONG)
   const every = (label: string) => found.filter((l) => l[0] === label).map((l) => l[1])
@@ -226,11 +441,11 @@ export function readOpinion(answer: string, prompt: string, all: Chapter[]) {
   )
 }
 
-export function readNotes(answer: string, prompt: string) {
+export function readInstructions(answer: string, prompt: string) {
   const text = check(answer, prompt)
     .replace(/^\s*```.*$/gm, '')
     .trim()
   if (/nothing remembered/i.test(text) && countWords(text) < 40)
-    throw new FriendlyError('It does not remember anything about your book. Check that Memory is on in its settings, or write a few notes yourself.')
+    throw new FriendlyError('It does not remember anything about your writing. Check that Memory is on in its settings, or write a few instructions yourself.')
   return text
 }

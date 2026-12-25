@@ -14,6 +14,8 @@ export interface Suggestion {
   kind: string
   why: string
   status: 'pending' | 'accepted' | 'skipped'
+  /** Set when this change was suggested to settle a duplicate. */
+  findingId?: string
 }
 
 export interface Chapter {
@@ -32,6 +34,12 @@ export interface Passage {
   note: string
 }
 
+export interface Turn {
+  role: 'user' | 'assistant'
+  text: string
+}
+
+/** Paragraphs that say much the same thing. */
 export interface Repetition {
   id: string
   theme: string
@@ -39,7 +47,10 @@ export interface Repetition {
   advice: string
   importance: 'high' | 'medium' | 'low'
   passages: Passage[]
-  done?: boolean
+  /** What the author decided. Not set until they do. */
+  status?: 'kept' | 'fixed'
+  /** What the author and the AI have said about it. */
+  turns?: Turn[]
 }
 
 export interface RepetitionReport {
@@ -60,7 +71,7 @@ export interface OpinionReport {
 
 /** Work handed to a chat app by copy and paste. Saved with the book, so it survives the iPad closing this app. */
 export interface PasteJob {
-  kind: EditSource | 'repeats' | 'opinion' | 'notes'
+  kind: EditSource | 'repeats' | 'opinion' | 'instructions' | 'direction' | 'rewrite' | 'discuss'
   /** null means the whole book. */
   chapterId: string | null
   prompts: string[]
@@ -69,6 +80,17 @@ export interface PasteJob {
   /** The current prompt has been copied. */
   copied: boolean
   found: number
+  findingId?: string
+  /** Main points gathered so far, when a long book is compared in rounds. */
+  points?: { gist: string; passages: Passage[] }[]
+  /** Which step a long book is at: reading parts, comparing what they say, or checking likely matches in full. */
+  round?: 'read' | 'compare' | 'check'
+  /** More likely duplicates turned up than one message can hold. */
+  more?: boolean
+  /** The editor's notes on each part read so far, for an opinion on a long book. */
+  readerNotes?: string[]
+  /** Chapter ids in the order they were numbered when the messages were written. */
+  order?: string[]
   startedAt: number
 }
 
@@ -76,12 +98,16 @@ export interface Book {
   id: string
   title: string
   author: string
-  /** What the author wants the AI editor to know: audience, tone, things to leave alone. */
+  /** The editorial direction: the author's standing instructions, sent with every AI request. */
   notes: string
+  /** A new version of the direction from the AI, waiting for the author to accept it. */
+  suggestedNotes?: string
   chapterIds: string[]
   createdAt: number
   updatedAt: number
   repetition?: RepetitionReport
+  /** What each paragraph says, by a fingerprint of its words, so a free account only reads new or changed ones again. */
+  read?: Record<string, string[]>
   opinion?: OpinionReport
   paste?: PasteJob
 }

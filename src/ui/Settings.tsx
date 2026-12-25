@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { checkKey, MODELS } from '../lib/ai'
 import type { ModelChoice, Settings } from '../types'
 import { CHAT_APPS } from '../lib/paste'
-import { Dialog } from './common'
+import { Dialog, Icon } from './common'
 
 interface Props {
   settings: Settings
@@ -107,13 +107,37 @@ function ConnectClaude({ settings, onChange }: Props) {
   )
 }
 
-export function SettingsDialog({ settings, onChange, onClose }: Props & { onClose: () => void }) {
+interface Direction {
+  books: { id: string; title: string; notes: string }[]
+  onOpen: (id: string) => void
+}
+
+export function SettingsDialog({ settings, onChange, onClose, direction }: Props & { onClose: () => void; direction?: Direction }) {
   return (
     <Dialog title="Settings" onClose={onClose}>
       <section>
         <h3>How you get help</h3>
         <ChooseHelp settings={settings} onChange={onChange} />
       </section>
+      {!!direction?.books.length && (
+        <section>
+          <h3>Editorial direction</h3>
+          <p>The editing instructions your editor follows. Each book has its own, and you can bring them over from ChatGPT.</p>
+          <ul className="links">
+            {direction.books.map((b) => (
+              <li key={b.id}>
+                <button onClick={() => direction.onOpen(b.id)}>
+                  <span>
+                    <strong>{b.title}</strong>
+                    <span className="quiet clamp">{b.notes.trim() || 'No instructions yet'}</span>
+                  </span>
+                  <Icon name="next" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       {settings.way === 'key' && <fieldset>
         <legend>Which Claude to use</legend>
         {(Object.keys(MODELS) as ModelChoice[]).map((m) => (

@@ -1,26 +1,29 @@
 import type { Editor as TiptapEditor } from '@tiptap/core'
 import { closeHistory } from '@tiptap/pm/history'
-import { TextSelection } from '@tiptap/pm/state'
+import { EditorState, TextSelection } from '@tiptap/pm/state'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as ai from '../lib/ai'
 import { addSnapshot, listSnapshots, newId, saveBook, saveChapter, saveSettings } from '../lib/db'
 import { backupFile, shareFile, wordFile } from '../lib/exporter'
+import { isOpen, live, rememberKept, removeParagraphs } from '../lib/duplicates'
 import { FriendlyError, importFiles, type ImportResult } from '../lib/importer'
 import * as paste from '../lib/paste'
 import { toNode } from '../lib/schema'
 import { docParagraphs, docWords, locate, paragraphs, replaceText } from '../lib/text'
-import type { Book, Chapter, Doc, Passage, PasteJob, Settings, Snapshot, Suggestion } from '../types'
+import type { Book, Chapter, Doc, PasteJob, Repetition, RepetitionReport, Settings, Snapshot, Suggestion, Turn } from '../types'
 import { Confirm, Dialog, Icon, plural, when } from './common'
 import { Editor, type Selected } from './Editor'
 import { highlightKey, type Mark } from './highlights'
 import { ImportReview } from './ImportReview'
-import { type Page, Panel, type RunState } from './Panel'
+import { type Page, Panel, type RunState, waiting } from './Panel'
 import { PasteDialog } from './PasteDialog'
 import { isReady, SettingsDialog } from './Settings'
 
 interface Props {
   book: Book
   chapters: Chapter[]
+  /** Opens the editor panel at this page. */
+  page?: Page
   settings: Settings
   onSettings: (s: Settings) => void
   onExit: () => void
@@ -47,12 +50,14 @@ export function BookView(props: Props) {
   const [currentId, setCurrentId] = useState(props.chapters[0]!.id)
   const [editing, setEditing] = useState(false)
   const [side, setSide] = useState(() => matchMedia('(min-width: 1000px)').matches)
-  const [panel, setPanel] = useState(() => matchMedia('(min-width: 1000px)').matches)
-  const [page, setPage] = useState<Page>('home')
+  const [panel, setPanel] = useState(() => !!props.page || matchMedia('(min-width: 1000px)').matches)
+  const [page, setPage] = useState<Page>(props.page ?? 'home')
+  const [dupId, setDupId] = useState<string | null>(null)
+  const [streaming, setStreaming] = useState<string | null>(null)
   const [run, setRun] = useState<RunState | null>(null)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
-  const [turns, setTurns] = useState<ai.Turn[]>([])
+  const [turns, setTurns] = useState<Turn[]>([])
   const [selected, setSelected] = useState<Selected | null>(null)
   const [wishing, setWishing] = useState<Selected | null>(null)
   const [activeId, setActiveId] = useState<string | null>(null)
@@ -180,9 +185,9 @@ export function BookView(props: Props) {
     if (!jump.current) pageArea.current?.scrollTo(0, 0)
   }, [])
 
-  const goTo = (j: Jump) => {
+  const goTo = (j: Jump, stay = false) => {
     jump.current = j
-    if (!matchMedia('(min-width: 760px)').matches) setPanel(false)
+    if (!stay && !matchMedia('(min-width: 760px)').matches) setPanel(false)
     if (j.chapterId !== currentId) openChapter(j.chapterId)
     else land()
   }
@@ -207,6 +212,8 @@ export function BookView(props: Props) {
     }))
   }, [pending, chapter.doc])
 
+  const openFindings = useMemo(() => book.repetition?.findings.filter(isOpen) ?? [], [book.repetition])
+
   useEffect(() => {
     if (!editor || editor.isDestroyed) return
     const doc = editor.state.doc
@@ -220,8 +227,15 @@ export function BookView(props: Props) {
       if (p) marks.push({ id: '', from: p.from, to: p.to, active: true })
       else if (whole?.text) marks.push({ id: '', from: whole.start, to: whole.start + whole.text.length, active: true })
     }
+    for (const f of openFindings) {
+      for (const p of f.passages) {
+        if (p.chapterId !== currentId) continue
+        const whole = locate(doc, p.quote, p.paragraph)?.paragraph
+        if (whole) marks.push({ id: `dup:${f.id}`, from: whole.start, to: whole.start + whole.text.length, active: f.id === dupId, kind: 'dup' })
+      }
+    }
     editor.view.dispatch(editor.state.tr.setMeta(highlightKey, marks).setMeta('addToHistory', false))
-  }, [editor, pending, activeId, spot, currentId])
+  }, [editor, pending, activeId, spot, currentId, openFindings, dupId, chapter.doc])
 
   const setStatus = (ids: string[], status: Suggestion['status']) =>
     updateChapter(currentId, (c) => ({ suggestions: c.suggestions.map((s) => (ids.includes(s.id) ? { ...s, status } : s)) }))
@@ -255,7 +269,7 @@ export function BookView(props: Props) {
   }
 
   const decide = (s: Suggestion, status: 'accepted' | 'skipped') => {
-    const rest = pending.filter((x) => x.id !== s.id && places.has(x.id))
+    const rest = waiting(chapter).filter((x) => x.id !== s.id && places.has(x.id))
     const next = rest.find((x) => x.paragraph >= s.paragraph) ?? rest[0]
     const before = chapter.doc
     if (status === 'accepted') {
@@ -322,6 +336,8 @@ export function BookView(props: Props) {
     }
   }
 
+  const finding = (id?: string) => bookRef.current.repetition?.findings.find((f) => f.id === id)
+
   const takeAnswer = (text: string) => {
     const job = bookRef.current.paste!
     const prompt = job.prompts[job.at]!
@@ -334,18 +350,34 @@ export function BookView(props: Props) {
       setPasting(false)
       updateBook({ paste: undefined })
     }
-    if (job.kind === 'notes') {
-      const notes = paste.readNotes(text, prompt)
-      updateBook({ notes: [bookRef.current.notes.trim(), notes].filter(Boolean).join('\n\n') })
-      finish('Your notes are saved. Your editor will follow them from now on.')
-      setDialog('about')
+    if (job.kind === 'instructions') {
+      const brought = paste.readInstructions(text, prompt)
+      updateBook({ notes: [bookRef.current.notes.trim(), brought].filter(Boolean).join('\n\n') })
+      setPage('direction')
+      finish('Your instructions are saved. Read them through, and change anything you like.')
+    } else if (job.kind === 'direction') {
+      updateBook({ suggestedNotes: paste.readInstructions(text, prompt) })
+      setPage('direction')
+      finish('A new version is ready for you to read.')
+    } else if (job.kind === 'rewrite' || job.kind === 'discuss') {
+      const f = finding(job.findingId)
+      if (!f) throw new FriendlyError('That duplicate is no longer in your list. Tap Cancel to clear this.')
+      finish(placeRewrite(f, paste.readDuplicateEdits(text, job, all, f)))
     } else if (job.kind === 'repeats') {
-      const report = paste.readRepeats(text, prompt, all, target)
-      updateBook({ repetition: report })
-      setPage('repeats')
-      finish(report.findings.length ? `Found ${plural(report.findings.length, 'repeated idea')}.` : 'No repeated ideas stood out.')
+      if (job.round === 'read') {
+        const { job: next, read } = paste.takePoints(job, text, bookRef.current, all)
+        return updateBook({ paste: next, read })
+      }
+      if (job.round === 'compare') {
+        const next = paste.takeMatches(job, text, bookRef.current, all)
+        if (next) return updateBook({ paste: next })
+        return finish(newReport({ at: Date.now(), chapterId: job.chapterId, overall: 'Your editor compared everything and found nothing that says the same thing twice.', findings: [] }))
+      }
+      const done = newReport(paste.readRepeats(text, prompt, paste.asSent(job, all), target))
+      finish(job.more ? `${done} There may be more, so once you have settled these, look again.` : done)
     } else if (job.kind === 'opinion') {
-      updateBook({ opinion: paste.readOpinion(text, prompt, all) })
+      if (job.readerNotes && job.at + 1 < job.prompts.length) return updateBook({ paste: paste.takeReaderNotes(job, text, bookRef.current) })
+      updateBook({ opinion: paste.readOpinion(text, prompt, paste.asSent(job, all)) })
       setPage('opinion')
       finish('Your editor’s letter is ready.')
     } else {
@@ -392,11 +424,9 @@ export function BookView(props: Props) {
       })
     }
     if (task === 'repeats') {
-      return void work(task, 'Looking for repeated ideas. This can take a few minutes…', async (r) => {
-        const report = await ai.findRepeats(r, bookRef.current, chaptersRef.current, whole ? null : chaptersRef.current.find((c) => c.id === currentId)!)
-        updateBook({ repetition: report })
-        return report.findings.length ? `Found ${plural(report.findings.length, 'repeated idea')}.` : 'No repeated ideas stood out.'
-      })
+      return void work(task, 'Reading for duplicate paragraphs. This can take a few minutes…', async (r) =>
+        newReport(await ai.findRepeats(r, bookRef.current, chaptersRef.current, whole ? null : chaptersRef.current.find((c) => c.id === currentId)!)),
+      )
     }
     if (task === 'opinion') {
       return void work(task, 'Reading your whole book. This can take a few minutes…', async (r) => {
@@ -407,7 +437,7 @@ export function BookView(props: Props) {
   }
 
   const ask = (text: string, whole: boolean) => {
-    const history: ai.Turn[] = [...turns, { role: 'user', text }]
+    const history: Turn[] = [...turns, { role: 'user', text }]
     setTurns([...history, { role: 'assistant', text: '' }])
     void work('ask', 'Claude is thinking…', async (r) => {
       let answered = false
@@ -444,13 +474,142 @@ export function BookView(props: Props) {
     request(currentId, sel.paragraphs, sel.text, text)
   }
 
-  const fixPassage = (p: Passage, advice: string) => {
-    const c = chaptersRef.current.find((x) => x.id === p.chapterId)
-    if (!c) return
-    const place = locate(toNode(c.doc), p.quote, p.paragraph)
-    if (!place) return setError('Those words have changed since Claude read them. Look for repeats again.')
-    goTo({ chapterId: p.chapterId, paragraph: place.paragraph.number, quote: p.quote })
-    request(p.chapterId, [place.paragraph.number], place.paragraph.text, `This passage repeats an idea found elsewhere in the book. ${advice} Reduce the repetition here.`)
+  // --- Duplicates ---------------------------------------------------------------
+
+  const patchFinding = (id: string, patch: Partial<Repetition>) => {
+    const r = bookRef.current.repetition
+    if (r) updateBook({ repetition: { ...r, findings: r.findings.map((f) => (f.id === id ? { ...f, ...patch } : f)) } })
+  }
+
+  const openDup = (id: string) => {
+    setDupId(id)
+    setSpot(null)
+    const f = finding(id)
+    const first = f?.passages.find((p) => p.chapterId === currentId && live(chaptersRef.current, p)) ?? f?.passages.find((p) => live(chaptersRef.current, p))
+    if (first) goTo({ ...first, id }, true)
+  }
+
+  const newReport = (report: RepetitionReport) => {
+    const next = rememberKept(report, bookRef.current.repetition, chaptersRef.current)
+    for (const c of chaptersRef.current) {
+      if (c.suggestions.some((s) => s.findingId)) updateChapter(c.id, (x) => ({ suggestions: x.suggestions.filter((s) => !s.findingId) }))
+    }
+    updateBook({ repetition: next })
+    setPage('repeats')
+    const open = next.findings.filter(isOpen)
+    if (open[0]) openDup(open[0].id)
+    else setDupId(null)
+    return open.length ? `Found ${plural(open.length, 'duplicate')}. They are highlighted on the page.` : 'No duplicates stood out.'
+  }
+
+  /** Records a decision and moves to the next duplicate. */
+  const settle = (f: Repetition, status: 'kept' | 'fixed') => {
+    patchFinding(f.id, { status })
+    const all = bookRef.current.repetition!.findings
+    const at = all.findIndex((x) => x.id === f.id)
+    const next = [...all.slice(at), ...all.slice(0, at)].find(isOpen)
+    if (next) openDup(next.id)
+    else setDupId(f.id)
+  }
+
+  /** Changes chapters that may not be open, and returns a way to put everything back. */
+  const changeChapters = async (f: Repetition, reason: string, changes: Map<string, (c: Chapter) => Partial<Chapter>>) => {
+    const before = chaptersRef.current.filter((c) => changes.has(c.id))
+    await Promise.all(before.map((c) => addSnapshot(c, reason))).catch(failed)
+    for (const [id, change] of changes) updateChapter(id, change)
+    setRevision((r) => r + 1)
+    return () => {
+      for (const c of before) updateChapter(c.id, () => ({ doc: c.doc, suggestions: c.suggestions }))
+      patchFinding(f.id, { status: undefined })
+      setDupId(f.id)
+      setRevision((r) => r + 1)
+      setToast(null)
+    }
+  }
+
+  const keepOnly = async (f: Repetition, index: number) => {
+    const all = chaptersRef.current
+    const kept = live(all, f.passages[index]!)
+    const gone = new Map<string, Set<number>>()
+    for (const [i, p] of f.passages.entries()) {
+      const l = live(all, p)
+      // Two quotes can come from the same paragraph as the one being kept.
+      if (i === index || !l || (l.chapter.id === kept?.chapter.id && l.paragraph.number === kept.paragraph.number)) continue
+      gone.set(l.chapter.id, (gone.get(l.chapter.id) ?? new Set()).add(l.paragraph.number))
+    }
+    const n = [...gone.values()].reduce((a, b) => a + b.size, 0)
+    const undo = await changeChapters(f, 'Before removing a duplicate', new Map([...gone].map(([id, numbers]) => [id, (c: Chapter) => ({ doc: removeParagraphs(c.doc, [...numbers]) })])))
+    settle(f, 'fixed')
+    say(`${plural(n, 'paragraph')} removed.`, undo)
+  }
+
+  const placeRewrite = (f: Repetition, placed: ReturnType<typeof ai.toPlaced>) => {
+    for (const c of chaptersRef.current) {
+      const found = placed.find((x) => x.chapterId === c.id)?.found ?? []
+      if (found.length || c.suggestions.some((s) => s.findingId === f.id)) {
+        updateChapter(c.id, (x) => ({ suggestions: [...x.suggestions.filter((s) => s.findingId !== f.id), ...found] }))
+      }
+    }
+    setPage('repeats')
+    setDupId(f.id)
+    return placed.length ? 'A change is ready for you to look at.' : 'Your editor had no change to suggest for this one.'
+  }
+
+  const rewrite = (f: Repetition) => {
+    if (settings.way === 'paste') return begin(() => paste.duplicateJob(bookRef.current, chaptersRef.current, f, 'rewrite'))
+    void work('duplicate', 'Working out a change…', async (r) => placeRewrite(f, await ai.rewriteDuplicate(r, bookRef.current, chaptersRef.current, f)))
+  }
+
+  const discuss = (f: Repetition, question: string) => {
+    const history: Turn[] = [...(f.turns ?? []), { role: 'user', text: question }]
+    void work('duplicate', 'Claude is thinking…', async (r) => {
+      patchFinding(f.id, { turns: history })
+      setStreaming('')
+      try {
+        const text = await ai.chat(r, bookRef.current, chaptersRef.current, null, history, setStreaming, f)
+        patchFinding(f.id, { turns: [...history, { role: 'assistant', text }] })
+      } catch (e) {
+        patchFinding(f.id, { turns: f.turns })
+        throw e
+      } finally {
+        setStreaming(null)
+      }
+      return 'Answered.'
+    })
+  }
+
+  const decideChange = async (f: Repetition, chapterId: string, s: Suggestion, use: boolean) => {
+    const mark = (c: Chapter) => c.suggestions.map((x) => (x.id === s.id ? { ...x, status: use ? ('accepted' as const) : ('skipped' as const) } : x))
+    if (use) {
+      const c = chaptersRef.current.find((x) => x.id === chapterId)!
+      const state = EditorState.create({ doc: toNode(c.doc) })
+      const place = locate(state.doc, s.original, s.paragraph)
+      if (!place) return setError('Those words have changed, so this suggestion no longer fits.')
+      const doc = replaceText(state.tr, place, s.replacement).doc.toJSON() as Doc
+      say('Change made.', await changeChapters(f, 'Before settling a duplicate', new Map([[chapterId, (x: Chapter) => ({ doc, suggestions: mark(x) })]])))
+    } else updateChapter(chapterId, (c) => ({ suggestions: mark(c) }))
+    const mine = chaptersRef.current.flatMap((c) => c.suggestions.filter((x) => x.findingId === f.id))
+    if (!mine.some((x) => x.status === 'pending') && mine.some((x) => x.status === 'accepted')) settle(f, 'fixed')
+  }
+
+  // --- Editorial direction --------------------------------------------------------
+
+  const refine = (wishText: string) => {
+    if (settings.way === 'paste') return begin(() => paste.directionJob(bookRef.current, chaptersRef.current, wishText))
+    void work('direction', 'Writing a new version…', async (r) => {
+      updateBook({ suggestedNotes: await ai.refineDirection(r, bookRef.current, chaptersRef.current, wishText) })
+      return 'A new version is ready for you to read.'
+    })
+  }
+
+  const useSuggested = (use: boolean) => {
+    const { notes, suggestedNotes } = bookRef.current
+    updateBook({ suggestedNotes: undefined, ...(use && { notes: suggestedNotes! }) })
+    if (use)
+      say('Your editor will follow this version from now on.', () => {
+        updateBook({ notes, suggestedNotes })
+        setToast(null)
+      })
   }
 
   // --- Chapters ----------------------------------------------------------------
@@ -592,7 +751,7 @@ export function BookView(props: Props) {
         <nav className="side" aria-label="Chapters">
           <ol>
             {chapters.map((c, i) => {
-              const n = c.suggestions.filter((s) => s.status === 'pending').length
+              const n = waiting(c).length
               return (
                 <li key={c.id}>
                   <button className="thumb" aria-current={c.id === chapter.id} onClick={() => openChapter(c.id)}>
@@ -665,6 +824,17 @@ export function BookView(props: Props) {
             onSelect={setSelected}
             onPick={(id) => {
               if (!id) return
+              if (id.startsWith('dup:')) {
+                setDupId(id.slice(4))
+                setPage('repeats')
+                return setPanel(true)
+              }
+              const f = pending.find((x) => x.id === id)?.findingId
+              if (f) {
+                setDupId(f)
+                setPage('repeats')
+                return setPanel(true)
+              }
               setActiveId(id)
               setPage('edits')
               setPanel(true)
@@ -728,18 +898,44 @@ export function BookView(props: Props) {
           onAcceptAll={() => void acceptAll()}
           onOpenChapter={openChapter}
           onGo={(p) => goTo(p)}
-          onFixPassage={fixPassage}
-          onRepeatDone={(id, done) =>
-            book.repetition && updateBook({ repetition: { ...book.repetition, findings: book.repetition.findings.map((f) => (f.id === id ? { ...f, done } : f)) } })
-          }
           turns={turns}
           onAsk={ask}
           onClearChat={() => setTurns([])}
           words={(whole) => (whole ? totalWords : (counts.get(chapter.id) ?? 0))}
-          pastes={(task) => (task === 'grammar' || task === 'improve' ? Math.max(1, paste.editJob(book, chapters, chapter, task).prompts.length) : 1)}
+          pastes={(task, whole) =>
+            task === 'grammar' || task === 'improve'
+              ? Math.max(1, paste.editJob(book, chapters, chapter, task).prompts.length)
+              : task === 'repeats'
+                ? paste.repeatMessages(book, whole ? chapters : [chapter])
+                : paste.opinionMessages(chapters)
+          }
+          dupId={dupId}
+          streaming={streaming}
+          onOpenDup={openDup}
+          onKeepAll={(f) => {
+            settle(f, 'kept')
+            say('Kept as they are.', () => {
+              patchFinding(f.id, { status: undefined })
+              setDupId(f.id)
+              setToast(null)
+            })
+          }}
+          onKeepOnly={(f, i) => void keepOnly(f, i)}
+          onRewrite={rewrite}
+          onDiscuss={discuss}
+          onDiscussOutside={(f) => begin(() => paste.duplicateJob(bookRef.current, chaptersRef.current, f, 'discuss'))}
+          onReopen={(f) => {
+            patchFinding(f.id, { status: undefined })
+            setDupId(f.id)
+          }}
+          onDecideChange={(f, id, x, use) => void decideChange(f, id, x, use)}
+          onDirection={(notes) => updateBook({ notes })}
+          onBring={() => begin(paste.instructionsJob)}
+          onRefine={refine}
+          onUseSuggested={useSuggested}
           askPrompt={(text, whole) => paste.askPrompt(book, chapters, whole ? null : chapter, text)}
           onContinuePaste={() => setPasting(true)}
-          onAbout={() => setDialog('about')}
+          onSettingsOpen={() => setDialog('settings')}
           onClose={() => setPanel(false)}
         />
       )}
@@ -786,7 +982,21 @@ export function BookView(props: Props) {
         />
       )}
       {wishing && <WishDialog free={settings.way === 'paste'} selected={wishing} busy={!!run} onWish={(t) => wish(wishing, t)} onClose={() => setWishing(null)} />}
-      {dialog === 'settings' && <SettingsDialog settings={settings} onChange={onSettings} onClose={() => setDialog(null)} />}
+      {dialog === 'settings' && (
+        <SettingsDialog
+          settings={settings}
+          onChange={onSettings}
+          direction={{
+            books: [book],
+            onOpen: () => {
+              setDialog(null)
+              setPage('direction')
+              setPanel(true)
+            },
+          }}
+          onClose={() => setDialog(null)}
+        />
+      )}
       {dialog === 'share' && <ShareDialog book={book} chapters={chapters} onClose={() => setDialog(null)} />}
       {dialog === 'about' && (
         <AboutDialog
@@ -796,10 +1006,6 @@ export function BookView(props: Props) {
           onSize={(textSize) => {
             onSettings({ ...settings, textSize })
             void saveSettings({ ...settings, textSize })
-          }}
-          onBring={() => {
-            setDialog(null)
-            begin(() => paste.notesJob(bookRef.current))
           }}
           onClose={() => setDialog(null)}
         />
@@ -868,7 +1074,7 @@ function ShareDialog({ book, chapters, onClose }: { book: Book; chapters: Chapte
   )
 }
 
-function AboutDialog({ book, onChange, onBring, size, onSize, onClose }: { onBring: () => void; book: Book; onChange: (b: Partial<Book>) => void; size: number; onSize: (n: number) => void; onClose: () => void }) {
+function AboutDialog({ book, onChange, size, onSize, onClose }: { book: Book; onChange: (b: Partial<Book>) => void; size: number; onSize: (n: number) => void; onClose: () => void }) {
   return (
     <Dialog title="About this book" onClose={onClose}>
       <label>
@@ -879,19 +1085,6 @@ function AboutDialog({ book, onChange, onBring, size, onSize, onClose }: { onBri
         Author
         <input value={book.author} onChange={(e) => onChange({ author: e.target.value })} />
       </label>
-      <label>
-        What should your editor know?
-        <textarea
-          rows={5}
-          value={book.notes}
-          onChange={(e) => onChange({ notes: e.target.value })}
-          placeholder="Who is it for? How should it sound? Is there anything to leave alone?"
-        />
-      </label>
-      <div className="bring">
-        <button onClick={onBring}>Bring my notes from ChatGPT</button>
-        <p className="quiet">If you have worked on your book with ChatGPT or Claude before, it can write these notes for you from what it remembers. You can change them afterwards.</p>
-      </div>
       <label>
         Size of the text on the page
         <input type="range" min={15} max={30} value={size} onChange={(e) => onSize(Number(e.target.value))} />

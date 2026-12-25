@@ -1,21 +1,24 @@
 import { type ReactNode, useEffect, useRef, useState } from 'react'
-import { estimateCost, formatCost, type Task, type Turn } from '../lib/ai'
+import { estimateCost, formatCost, type Task } from '../lib/ai'
+import { isOpen } from '../lib/duplicates'
 import { CHAT_APPS } from '../lib/paste'
 import { wordDiff } from '../lib/text'
-import type { Book, Chapter, Passage, Settings, Suggestion } from '../types'
+import type { Book, Chapter, Passage, Settings, Suggestion, Turn } from '../types'
 import { Icon, plural, when } from './common'
+import { Direction, type DirectionActions } from './Direction'
+import { type DuplicateActions, Duplicates, outsideName } from './Duplicates'
 import { ChooseHelp, isReady } from './Settings'
 import { CopyAndOpen } from './PasteDialog'
 
-export type Page = 'home' | 'edits' | Task
+export type Page = 'home' | 'edits' | 'direction' | Task
 
 export interface RunState {
-  task: Task | 'request'
+  task: Task | 'request' | 'duplicate' | 'direction'
   label: string
   cost: number
 }
 
-export interface PanelProps {
+export interface PanelProps extends DuplicateActions, DirectionActions {
   book: Book
   chapters: Chapter[]
   chapter: Chapter
@@ -35,18 +38,17 @@ export interface PanelProps {
   onDecide: (s: Suggestion, status: 'accepted' | 'skipped') => void
   onAcceptAll: () => void
   onOpenChapter: (id: string) => void
-  onGo: (p: Passage) => void
-  onFixPassage: (p: Passage, advice: string) => void
-  onRepeatDone: (id: string, done: boolean) => void
+  /** An answer about a duplicate as it is being written. */
+  streaming: string | null
   turns: Turn[]
   onAsk: (text: string, whole: boolean) => void
   onClearChat: () => void
   words: (whole: boolean) => number
   /** How many messages this would take with a free account. */
-  pastes: (task: Task) => number
+  pastes: (task: Task, whole: boolean) => number
   askPrompt: (text: string, whole: boolean) => string
   onContinuePaste: () => void
-  onAbout: () => void
+  onSettingsOpen: () => void
   onClose: () => void
 }
 
@@ -66,10 +68,10 @@ const TASKS: Record<Task, { title: string; short: string; about: string; start: 
     whole: 'choice',
   },
   repeats: {
-    title: 'Find repeated ideas',
-    short: 'Paragraphs that make the same point',
-    about: 'Your editor reads for paragraphs that say the same thing in different words, or tell the same story twice, and shows you each place.',
-    start: 'Look for repeats',
+    title: 'Find duplicate paragraphs',
+    short: 'Places that say the same thing twice',
+    about: 'Your editor reads through your book for paragraphs that more or less say the same thing, even in different words. It highlights them, and you go through them one at a time.',
+    start: 'Look for duplicates',
     whole: 'choice',
   },
   opinion: {
@@ -89,9 +91,12 @@ const TASKS: Record<Task, { title: string; short: string; about: string; start: 
 }
 
 export function Panel(p: PanelProps) {
-  const [whole, setWhole] = useState(false)
-  const pending = p.chapter.suggestions.filter((s) => s.status === 'pending')
-  const title = p.page === 'home' ? 'Your editor' : p.page === 'edits' ? 'Suggested changes' : TASKS[p.page].title
+  // Duplicates are mostly found between chapters, so that search starts with the whole book.
+  const [scopes, setScopes] = useState<Partial<Record<Page, boolean>>>({ repeats: true })
+  const whole = scopes[p.page] ?? false
+  const setWhole = (w: boolean) => setScopes({ ...scopes, [p.page]: w })
+  const pending = waiting(p.chapter)
+  const title = p.page === 'home' ? 'Your editor' : p.page === 'edits' ? 'Suggested changes' : p.page === 'direction' ? 'Editorial direction' : TASKS[p.page].title
   return (
     <aside className="panel" aria-label="Your editor">
       <header className="panel-head">
@@ -133,7 +138,8 @@ export function Panel(p: PanelProps) {
       <div className="panel-body">
         {p.page === 'home' && <Home {...p} pending={pending.length} />}
         {p.page === 'edits' && <Edits {...p} pending={pending} />}
-        {p.page !== 'home' && p.page !== 'edits' && (
+        {p.page === 'direction' && <Direction {...p} busy={!!p.run} onHelp={p.onSettingsOpen} />}
+        {p.page !== 'home' && p.page !== 'edits' && p.page !== 'direction' && (
           <TaskPage {...p} task={p.page} whole={TASKS[p.page].whole === 'always' || whole} setWhole={setWhole} pending={pending.length} />
         )}
       </div>
@@ -141,13 +147,24 @@ export function Panel(p: PanelProps) {
   )
 }
 
+/** Changes that settle a duplicate are shown with that duplicate instead. */
+export const waiting = (c: Chapter) => c.suggestions.filter((s) => s.status === 'pending' && !s.findingId)
+
 function Home(p: PanelProps & { pending: number }) {
+  const duplicates = p.book.repetition?.findings.filter(isOpen).length ?? 0
   return (
     <>
       {p.pending > 0 && (
         <button className="waiting" onClick={() => p.onPage('edits')}>
           <strong>{plural(p.pending, 'suggested change')} to look at</strong>
           <span>in {p.chapter.title}</span>
+          <Icon name="next" />
+        </button>
+      )}
+      {duplicates > 0 && (
+        <button className="waiting" onClick={() => p.onPage('repeats')}>
+          <strong>{plural(duplicates, 'duplicate')} to decide</strong>
+          <span>Go through them one at a time</span>
           <Icon name="next" />
         </button>
       )}
@@ -163,17 +180,22 @@ function Home(p: PanelProps & { pending: number }) {
           </li>
         ))}
       </ul>
-      {!p.book.notes.trim() && (
-        <button className="waiting" onClick={p.onAbout}>
-          <strong>Tell your editor how you like to work</strong>
-          <span>Write a few notes, or bring them from ChatGPT</span>
-          <Icon name="next" />
-        </button>
-      )}
+      <button className={p.book.notes.trim() ? 'waiting plain-card' : 'waiting'} onClick={() => p.onPage('direction')}>
+        <strong>Editorial direction</strong>
+        <span className="clamp">{p.book.notes.trim() || 'Tell your editor how to work on this book, or bring your instructions from ChatGPT'}</span>
+        <Icon name="next" />
+      </button>
       <p className="quiet">You can also select words on the page and tap “Edit with AI”.</p>
     </>
   )
 }
+
+const messagesNote = (n: number, chapterOnly: boolean) =>
+  n === 1
+    ? 'Takes one message.'
+    : chapterOnly
+      ? `Takes ${n} messages for this chapter.`
+      : `Takes ${n} short messages, because a free account reads about 6,000 words at a time. The app keeps your place, so you can stop and carry on later.`
 
 function Scope({ whole, setWhole, chapter }: { whole: boolean; setWhole: (w: boolean) => void; chapter: string }) {
   return (
@@ -208,14 +230,18 @@ function TaskPage(p: PanelProps & { task: Task; whole: boolean; setWhole: (w: bo
   if (p.task === 'ask') return <Ask {...p} scope={scope} cost={cost} />
   return (
     <>
-      <p>{t.about}</p>
+      {!(p.task === 'repeats' && p.book.repetition) && <p>{t.about}</p>}
+      {p.task === 'repeats' && p.book.repetition && (
+        <Duplicates {...p} report={p.book.repetition} busy={!!p.run} outside={outsideName(p.settings.way, p.settings.chatApp)} />
+      )}
+      {p.task === 'repeats' && p.book.repetition && <h3>Look again</h3>}
       {scope}
       <button className="primary big" disabled={!!p.run || !words} onClick={() => p.onStart(p.task, p.whole && !chapterOnly)}>
         {t.start}
       </button>
       <p className="quiet">
         {paste
-          ? `Free with ${app}. ${chapterOnly ? `Takes ${plural(p.pastes(p.task), 'message')} for this chapter.` : 'Takes one message.'}`
+          ? `Free with ${app}. ${messagesNote(p.pastes(p.task, p.whole), chapterOnly)}`
           : `Sends ${plural(words, 'word')} to Claude. Likely to cost ${cost}.`}
       </p>
       {(p.task === 'grammar' || p.task === 'improve') && p.pending > 0 && (
@@ -225,13 +251,12 @@ function TaskPage(p: PanelProps & { task: Task; whole: boolean; setWhole: (w: bo
           <Icon name="next" />
         </button>
       )}
-      {p.task === 'repeats' && <Repeats {...p} />}
       {p.task === 'opinion' && <OpinionView {...p} />}
     </>
   )
 }
 
-function Diff({ s }: { s: Suggestion }) {
+export function Diff({ s }: { s: Suggestion }) {
   return (
     <p className="diff">
       {wordDiff(s.original, s.replacement).map((c, i) =>
@@ -242,7 +267,7 @@ function Diff({ s }: { s: Suggestion }) {
 }
 
 function Edits(p: PanelProps & { pending: Suggestion[] }) {
-  const elsewhere = p.chapters.filter((c) => c.id !== p.chapter.id && c.suggestions.some((s) => s.status === 'pending'))
+  const elsewhere = p.chapters.filter((c) => c.id !== p.chapter.id && waiting(c).length > 0)
   const simple = p.pending.filter((s) => s.source === 'grammar' && p.placed.has(s.id))
   const active = useRef<HTMLLIElement>(null)
   useEffect(() => void active.current?.scrollIntoView({ block: 'nearest' }), [p.activeId])
@@ -285,7 +310,7 @@ function Edits(p: PanelProps & { pending: Suggestion[] }) {
             {elsewhere.map((c) => (
               <li key={c.id}>
                 <button onClick={() => p.onOpenChapter(c.id)}>
-                  {c.title} <span className="badge">{c.suggestions.filter((s) => s.status === 'pending').length}</span>
+                  {c.title} <span className="badge">{waiting(c).length}</span>
                 </button>
               </li>
             ))}
@@ -297,52 +322,6 @@ function Edits(p: PanelProps & { pending: Suggestion[] }) {
 }
 
 const chapterName = (p: PanelProps, id: string) => p.chapters.find((c) => c.id === id)?.title ?? 'A deleted chapter'
-const IMPORTANCE = { high: 'Worth fixing', medium: 'Worth a look', low: 'May be fine' }
-
-function Repeats(p: PanelProps) {
-  const r = p.book.repetition
-  if (!r) return null
-  return (
-    <section className="report">
-      <h3>
-        {r.chapterId ? chapterName(p, r.chapterId) : 'Whole book'} <span className="quiet">{when(r.at)}</span>
-      </h3>
-      <p>{r.overall}</p>
-      {r.findings.map((f) => (
-        <article key={f.id} className={f.done ? 'finding done' : 'finding'}>
-          <span className="kind">{IMPORTANCE[f.importance]}</span>
-          <h4>{f.theme}</h4>
-          {!f.done && (
-            <>
-              <p>{f.explanation}</p>
-              <ul className="passages">
-                {f.passages.map((q, i) => (
-                  <li key={i}>
-                    <button onClick={() => p.onGo(q)}>
-                      <strong>{chapterName(p, q.chapterId)}</strong>
-                      <q>{q.quote}</q>
-                      <span>{q.note}</span>
-                    </button>
-                    <button className="small" disabled={!!p.run} onClick={() => p.onFixPassage(q, `${f.theme}. ${f.explanation} ${f.advice}`)}>
-                      Suggest a change here
-                    </button>
-                  </li>
-                ))}
-              </ul>
-              <p>
-                <strong>What to do.</strong> {f.advice}
-              </p>
-            </>
-          )}
-          <button className="small" onClick={() => p.onRepeatDone(f.id, !f.done)}>
-            {f.done ? 'Open again' : 'Mark as dealt with'}
-          </button>
-        </article>
-      ))}
-    </section>
-  )
-}
-
 function OpinionView(p: PanelProps) {
   const o = p.book.opinion
   if (!o) return null
@@ -458,7 +437,7 @@ function Ask(p: PanelProps & { scope: ReactNode; cost: string; whole: boolean })
 }
 
 /** Shows an answer's simple formatting and turns [2:14] into a link to that paragraph. */
-function Answer({ text, chapters, onGo }: { text: string; chapters: Chapter[]; onGo: (p: Passage) => void }) {
+export function Answer({ text, chapters, onGo }: { text: string; chapters: Chapter[]; onGo: (p: Passage) => void }) {
   const inline = (s: string) =>
     s.split(/(\*\*[^*]+\*\*|\[\d+:\d+\])/).map((part, i) => {
       if (part.startsWith('**')) return <strong key={i}>{part.slice(2, -2)}</strong>
