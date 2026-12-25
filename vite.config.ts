@@ -25,7 +25,17 @@ const contentSecurityPolicy = (): Plugin => ({
 })
 
 const built = new Date().toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'UTC' })
-const version = `${built}${process.env.GITHUB_SHA ? ` (${process.env.GITHUB_SHA.slice(0, 7)})` : ''}`
+// GitHub numbers every publish, which gives a version that is easy to read out and compare.
+const version = { number: process.env.GITHUB_RUN_NUMBER ?? 'test', built }
+
+/** A small file the installed app reads to find out what the newest version is. */
+const versionFile = (): Plugin => ({
+  name: 'version-file',
+  apply: 'build',
+  generateBundle() {
+    this.emitFile({ type: 'asset', fileName: 'version.json', source: JSON.stringify(version) })
+  },
+})
 
 export default defineConfig({
   define: { __VERSION__: JSON.stringify(version) },
@@ -34,6 +44,7 @@ export default defineConfig({
   plugins: [
     react(),
     contentSecurityPolicy(),
+    versionFile(),
     VitePWA({
       registerType: 'prompt',
       includeAssets: ['icon.svg', 'apple-touch-icon.png'],

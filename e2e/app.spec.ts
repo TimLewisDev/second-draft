@@ -378,3 +378,20 @@ test('a long book goes across to a free account in parts, and keeps its place', 
   await expect(page.getByRole('heading', { name: 'The same days' })).toBeVisible()
   await expect(page.locator('.dup.active')).toContainText('Scene 1-1')
 })
+
+test('settings compare the version with the latest, and can update', async ({ page }) => {
+  await page.route('**/version.json*', (r) => r.fulfill({ json: { number: '999', built: '1 Jan 2030, 09:00' } }))
+  await openSample(page)
+  await page.getByRole('button', { name: 'Settings' }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('Your version')
+  await expect(dialog).toContainText('999')
+  await page.unroute('**/version.json*')
+  const reopened = page.waitForEvent('load')
+  await dialog.getByRole('button', { name: 'Update now' }).click()
+  await reopened
+  // The book is still there, and this time there is nothing newer.
+  await page.getByRole('button', { name: /The Clock Shed/ }).click()
+  await page.getByRole('button', { name: 'Settings' }).click()
+  await expect(dialog).toContainText('You have the latest version.')
+})

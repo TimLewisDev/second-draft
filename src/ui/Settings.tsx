@@ -1,9 +1,9 @@
-import { use, useState } from 'react'
+import { use, useEffect, useState } from 'react'
 import { checkKey, MODELS } from '../lib/ai'
 import type { ModelChoice, Settings } from '../types'
 import { CHAT_APPS } from '../lib/paste'
 import { Dialog, Icon } from './common'
-import { UpdateContext, VERSION } from './update'
+import { latestVersion, UpdateContext, VERSION, type Version } from './update'
 
 interface Props {
   settings: Settings
@@ -113,27 +113,59 @@ interface Direction {
   onOpen: (id: string) => void
 }
 
-function Version() {
-  const { ready, check } = use(UpdateContext)
-  const [state, setState] = useState<'idle' | 'looking' | 'newest' | 'found' | 'offline'>('idle')
-  const look = async () => {
-    setState('looking')
-    setState(await check().then((found) => (found ? 'found' : 'newest'), () => 'offline' as const))
+function VersionSection() {
+  const { apply } = use(UpdateContext)
+  const [latest, setLatest] = useState<Version | 'looking' | 'offline'>('looking')
+  const [updating, setUpdating] = useState(false)
+  const look = () => {
+    setLatest('looking')
+    latestVersion().then(setLatest, () => setLatest('offline'))
   }
+  useEffect(look, [])
+  const newer = typeof latest === 'object' && latest.number !== VERSION.number
   return (
     <section>
-      <h3>About this app</h3>
-      <p>Version {VERSION}</p>
-      {!ready && (
-        <button disabled={state === 'looking'} onClick={() => void look()}>
-          {state === 'looking' ? 'Looking…' : 'Check for an update'}
-        </button>
-      )}
-      <p className="quiet" role="status">
-        {state === 'newest' && 'You have the newest version.'}
-        {state === 'found' && !ready && 'A new version is downloading. A button to switch to it will appear in a moment.'}
-        {state === 'offline' && 'Could not check. Make sure you are connected to the internet.'}
+      <h3>App version</h3>
+      <dl className="versions">
+        <dt>Your version</dt>
+        <dd>
+          <strong>{VERSION.number}</strong> <span className="quiet">{VERSION.built}</span>
+        </dd>
+        <dt>Latest version</dt>
+        <dd>
+          {typeof latest === 'object' ? (
+            <>
+              <strong>{latest.number}</strong> <span className="quiet">{latest.built}</span>
+            </>
+          ) : (
+            <span className="quiet">{latest === 'looking' ? 'Looking…' : 'Could not check'}</span>
+          )}
+        </dd>
+      </dl>
+      <p role="status">
+        {newer && 'A newer version is ready for you.'}
+        {typeof latest === 'object' && !newer && 'You have the latest version.'}
+        {latest === 'offline' && 'Make sure you are connected to the internet, then check again.'}
       </p>
+      <div className="row">
+        {newer ? (
+          <button
+            className="primary"
+            disabled={updating}
+            onClick={() => {
+              setUpdating(true)
+              void apply()
+            }}
+          >
+            {updating ? 'Updating…' : 'Update now'}
+          </button>
+        ) : (
+          <button disabled={latest === 'looking'} onClick={look}>
+            Check again
+          </button>
+        )}
+      </div>
+      <p className="quiet">Updating reopens the app. Your books and settings stay as they are.</p>
     </section>
   )
 }
@@ -187,7 +219,7 @@ export function SettingsDialog({ settings, onChange, onClose, direction }: Props
           . Nothing is sent until you tap a button that says so.
         </p>
       </section>
-      <Version />
+      <VersionSection />
     </Dialog>
   )
 }

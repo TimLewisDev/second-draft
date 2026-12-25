@@ -34,7 +34,7 @@ export function UpdateNotice() {
     <div className="update" role="status">
       <span>A new version of Second Draft is ready.</span>
       <button onClick={later}>Later</button>
-      <button className="primary" onClick={apply}>
+      <button className="primary" onClick={() => void apply()}>
         Update now
       </button>
     </div>

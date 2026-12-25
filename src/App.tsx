@@ -9,7 +9,7 @@ import { ImportReview } from './ui/ImportReview'
 import { UpdateNotice } from './ui/common'
 import { Library } from './ui/Library'
 import { SettingsDialog } from './ui/Settings'
-import { type Update, UpdateContext } from './ui/update'
+import { download, startFresh, type Update, UpdateContext } from './ui/update'
 
 type View = { name: 'library' } | { name: 'review'; result: ImportResult } | { name: 'book'; book: Book; chapters: Chapter[]; page?: 'direction' }
 
@@ -118,19 +118,21 @@ function useUpdate(): Update {
       removeEventListener('keydown', touch)
     }
   }, [])
-  const apply = () => void updateServiceWorker(true)
+  const apply = async () => {
+    const r = registration.current ?? (await navigator.serviceWorker?.getRegistration())
+    if (await download(r)) {
+      void updateServiceWorker(true)
+      // The switch reopens the app at once. If that does not happen, do it the thorough way.
+      await new Promise((done) => setTimeout(done, 4000))
+    }
+    await startFresh(r)
+  }
   useEffect(() => {
-    if (ready && !touched.current && performance.now() < SETTLING) apply()
+    if (ready && !touched.current && performance.now() < SETTLING) void apply()
   }, [ready])
   return {
     ready,
     apply,
     later: () => setReady(false),
-    check: async () => {
-      const r = await registration.current?.update()
-      const found = !!(r?.installing || r?.waiting)
-      if (r?.waiting) setReady(true)
-      return found
-    },
   }
 }

@@ -45,7 +45,7 @@ export function CopyAndOpen({ text, app, onCopied, className = 'primary big' }: 
 
 /** What a pasted answer looked like on arrival, with characters that cannot be seen spelled out. */
 const peek = (text: string) =>
-  `What arrived: ${text.length.toLocaleString()} characters on ${plural(text.trim().split('\n').length, 'line')}, starting “${text.trim().slice(0, 140).replace(/[\p{Cf}\p{Cc}\p{Zl}\p{Zp}]/gu, (c) => (c === '\n' ? ' ' : `‹${c.codePointAt(0)!.toString(16)}›`))}” (app version ${VERSION})`
+  `What arrived: ${text.length.toLocaleString()} characters on ${plural(text.trim().split('\n').length, 'line')}, starting “${text.trim().slice(0, 140).replace(/[\p{Cf}\p{Cc}\p{Zl}\p{Zp}]/gu, (c) => (c === '\n' ? ' ' : `‹${c.codePointAt(0)!.toString(16)}›`))}” (version ${VERSION.number})`
 
 interface Props {
   job: PasteJob
