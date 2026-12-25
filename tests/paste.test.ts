@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { askPrompt, asSent, duplicateJob, editJob, opinionJob, opinionMessages, PASTE_LIMIT, readDuplicateEdits, readEdits, readInstructions, readOpinion, readRepeats, repeatMessages, repeatsJob, takeMatches, takePoints, takeReaderNotes } from '../src/lib/paste'
+import { askPrompt, followUp, LayoutError, asSent, duplicateJob, editJob, opinionJob, opinionMessages, PASTE_LIMIT, readDuplicateEdits, readEdits, readInstructions, readOpinion, readRepeats, repeatMessages, renew, repeatsJob, skipPart, takeMatches, takePoints, takeReaderNotes } from '../src/lib/paste'
 import type { Book, Chapter, Repetition } from '../src/types'
 import { p } from './helpers'
 
@@ -100,14 +100,14 @@ test('a long book is read in parts, compared, then checked in full', () => {
   while (j.round === 'read') {
     // Each part's answer names the paragraphs in that part only.
     const answer = [...j.prompts[j.at]!.matchAll(/^\[(\d):(\d+)\] C/gm)].map((m) => `POINT: Gist ${m[1]}-${m[2]} | ${m[1]}:${m[2]}`).join('\n')
-    if (first) expect(() => takePoints(j, first, current, big)).toThrow(/already added/)
+    if (first) expect(() => takePoints(j, first, current, big)).toThrow(/already saved/)
     first ||= answer
     const r = takePoints(j, answer, current, big)
     current = { ...current, read: r.read }
     j = r.job
   }
   expect(j.points).toHaveLength(40)
-  expect(() => takeMatches(j, first, current, big)).toThrow(/already added/)
+  expect(() => takeMatches(j, first, current, big)).toThrow(/already saved/)
   expect(j.prompts[j.at]).toContain('22. Gist 2-2')
   expect(takeMatches(j, 'NO MATCHES', current, big)).toBeNull()
 
@@ -146,7 +146,7 @@ test('an opinion on a long book is built from notes on each part', () => {
   expect(j.prompts).toHaveLength(opinionMessages(big))
   const notes = (n: number) => `Note ${n}. ` + 'It works well here and there. '.repeat(5)
   for (let n = 1; j.at < j.prompts.length - 1; n++) {
-    if (n > 1) expect(() => takeReaderNotes(j, notes(n - 1), book)).toThrow(/already added/)
+    if (n > 1) expect(() => takeReaderNotes(j, notes(n - 1), book)).toThrow(/already saved/)
     j = takeReaderNotes(j, notes(n), book)
   }
   expect(j.prompts.at(-1)).toContain('Note 1.')
@@ -186,9 +186,6 @@ test('understands the ways a chat app may write its points', () => {
   expect(() => gists('MATCH: 1, 2')).toThrow(/different message/)
   expect(() => gists('POINT: He left home | 9:1')).toThrow(/different message/)
 
-  // Sent before paragraphs carried both numbers, for a book that opens with a foreword.
-  const old = { ...j, prompts: j.prompts.map((x) => x.replace(/<chapter number="1" title="[^"]*">/, '<chapter number="2" title="Chapter 1: Home">').replace(/^\[\d+:/gm, '[')) }
-  expect(gists('POINT: He left home | 1:1', old)).toEqual(['He left home'])
 })
 
 test('a paragraph can make several points, and a point can span chapters', () => {
@@ -199,4 +196,59 @@ test('a paragraph can make several points, and a point can span chapters', () =>
   while (r.job.round === 'read') r = takePoints(r.job, `POINT: Rain again ${r.job.at}. | ${/^\[(3:\d+)\]/m.exec(r.job.prompts[r.job.at]!)![1]}`, { ...b, read: r.read }, small)
   const last = takeMatches(r.job, 'MATCH: 1, 2', b, small)!
   expect(last.prompts.at(-1)).toContain('- 1:1, 1:2, 1:12, 2:38, 1:16')
+})
+
+const story = [
+  'The harbour froze over in January and nobody could launch a boat for nine weeks.',
+  'My aunt sold bread from her kitchen window to anyone who knocked.',
+  'A lighthouse keeper has to like silence, or at least forgive it.',
+  'We burned the broken oars for firewood when the coal ran out.',
+  'In spring the first herring came back, thin and quick as knives.',
+  'She taught me to read using the backs of seed packets.',
+]
+const tale = [make('1', ...story), make('2', ...Array.from({ length: 30 }, (_, i) => words(`D${i}`)))]
+const said = ['The frozen harbour stopped every boat', 'An aunt sold bread from her window', 'Lighthouse keepers must accept silence', 'Broken oars became firewood', 'Herring returned in spring', 'Seed packets taught reading']
+
+test('an answer without its numbers is placed by its words and order', () => {
+  const j = repeatsJob(book, tale, null)
+  for (const line of [(g: string) => `POINT: ${g}`, (g: string) => `POINT: ${g} |`, (g: string, i: number) => `POINT: ${g} | 9:${i + 1}`]) {
+    const { read } = takePoints(j, said.map(line).join('\n'), book, tale)
+    expect(Object.values(read).slice(0, 6)).toEqual(said.map((g) => [g]))
+  }
+})
+
+test('characters that copying swaps or hides do not matter', () => {
+  const j = repeatsJob(book, tale, null)
+  for (const [colon, bar, end] of [[':\u2060', '|', '\r'], ['\u2236', '\uff5c', '\u2028'], ['\ua789', '\u2502', '\r\n']]) {
+    const { read } = takePoints(j, said.map((g, i) => `POINT: ${g} ${bar} 1${colon}${i + 1}`).join(end), book, tale)
+    expect(Object.values(read).slice(0, 6)).toEqual(said.map((g) => [g]))
+  }
+})
+
+test('there is always a way on from an answer that cannot be read', () => {
+  const j = repeatsJob(book, tale, null)
+  const odd = 'POINT: Onions need butter\nPOINT: Knead the dough twice'
+  expect(() => takePoints(j, odd, book, tale)).toThrow(LayoutError)
+  expect(() => takePoints(j, 'Here is a summary of your book.', book, tale)).toThrow(LayoutError)
+  expect(followUp(j)).toContain('POINT: 2:14 |')
+  // After asking again, whatever can be used is used.
+  expect(takePoints({ ...j, asked: true }, `${odd}\nPOINT: 1:2 | Bread was sold`, book, tale).job.at).toBe(1)
+  expect(skipPart(j, book, tale)!.at).toBe(1)
+  expect(skipPart({ ...j, at: j.prompts.length - 3 }, book, tale)).toBeNull()
+  expect(() => takeMatches({ ...j, at: 0, points: [{ gist: 'a', passages: [] }] }, 'MATCH: the bread ones', book, tale)).toThrow(LayoutError)
+})
+
+test('a book that is part way through gets the current wording', () => {
+  const j = repeatsJob(book, big, null)
+  const old = { ...book, paste: { ...j, at: 1, copied: true, prompts: j.prompts.map((x) => x.replace(/POINT: 2:14[^]*$/, 'old layout')) }, read: takePoints(j, 'POINT: 1:1 | First', book, big).read }
+  const now = renew(old, big).paste!
+  expect(now.prompts[1]).toBe(j.prompts[1])
+  expect([now.at, now.copied, now.prompts.length]).toEqual([1, true, j.prompts.length])
+  expect(renew({ ...book, paste: j }, big).paste).toBe(j)
+})
+
+test('a duplicate is found by its words when its number is wrong or missing', () => {
+  const r = readRepeats('OVERALL: Yes.\nREPEAT\nTHEME: Same\nPLACE: He could not bare it.\nPLACE: | He could not bare it. | a\nPLACE: 1:7 | He could not stand it. | b', PROMPT, [one, two], null)
+  expect(r.findings[0]!.passages.map((x) => x.chapterId)).toEqual(['1', '2'])
+  expect(() => readRepeats('OVERALL: Yes.\nREPEAT\nTHEME: Same\nPLACE: 9:9 | Not in the book | a', PROMPT, [one, two], null)).toThrow(LayoutError)
 })

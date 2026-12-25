@@ -45,7 +45,7 @@ const WISHES = ['Fix any mistakes', 'Make it clearer', 'Make it shorter', 'Make 
 
 export function BookView(props: Props) {
   const { settings, onSettings } = props
-  const [book, setBook] = useState(props.book)
+  const [book, setBook] = useState(() => paste.renew(props.book, props.chapters))
   const [chapters, setChapters] = useState(props.chapters)
   const [currentId, setCurrentId] = useState(props.chapters[0]!.id)
   const [editing, setEditing] = useState(false)
@@ -384,7 +384,7 @@ export function BookView(props: Props) {
       const found = paste.readEdits(text, prompt, target!, job.kind)
       const { kind } = job
       const had = (f: Suggestion) => target!.suggestions.some((s) => s.original === f.original && s.replacement === f.replacement)
-      if (job.at > 0 && found.length && found.every(had)) throw new FriendlyError(paste.ALREADY)
+      if (job.at > 0 && found.length && found.every(had)) throw new paste.AlreadyAdded()
       if (job.at === 0 && kind !== 'request') updateChapter(target!.id, (c) => ({ suggestions: c.suggestions.filter((s) => s.source !== kind || s.status === 'skipped') }))
       addSuggestions(target!.id, found)
       const total = job.found + found.length
@@ -973,6 +973,15 @@ export function BookView(props: Props) {
           onApp={(chatApp) => onSettings({ ...settings, chatApp })}
           onCopied={(copied) => updateBook({ paste: { ...bookRef.current.paste!, copied } })}
           onAnswer={takeAnswer}
+          onAsked={() => updateBook({ paste: { ...bookRef.current.paste!, asked: true } })}
+          onSkip={() => {
+            const next = paste.skipPart(bookRef.current.paste!, bookRef.current, chaptersRef.current)
+            if (next) return updateBook({ paste: next })
+            setPasting(false)
+            setPanel(true)
+            updateBook({ paste: undefined })
+            setError('Every part was skipped, so there is nothing to compare yet. You can start again whenever you like.')
+          }}
           onClose={() => {
             setPasting(false)
             setPanel(true)

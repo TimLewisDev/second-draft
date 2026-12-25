@@ -79,6 +79,8 @@ export interface PasteJob {
   at: number
   /** The current prompt has been copied. */
   copied: boolean
+  /** The chat app has been asked to correct the layout of its answer. */
+  asked?: boolean
   found: number
   findingId?: string
   /** Main points gathered so far, when a long book is compared in rounds. */

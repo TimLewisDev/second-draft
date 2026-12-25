@@ -66,6 +66,9 @@ input[type='radio'] { width: 22px; height: 22px; margin: 2px 0 0; accent-color: 
 .row.end { justify-content: flex-end; }
 /* An answer went in and there is another message to send. */
 .saved { padding: 12px 14px; border-radius: 10px; background: light-dark(#dff3e4, #1f4a2e); }
+/* What to do when an answer could not be read. */
+.mend { display: grid; justify-items: start; gap: 10px; padding-top: 4px; }
+.mend textarea { width: 100%; }
 .error, .note { padding: 12px 14px; border-radius: 10px; background: var(--accent-wash); }
 .error { color: var(--bad); background: light-dark(#fdecea, #40211f); }
 .badge { min-width: 24px; padding: 1px 7px; border-radius: 12px; background: var(--accent-fill); color: #fff; font-size: 14px; font-weight: 600; text-align: center; }

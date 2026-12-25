@@ -354,7 +354,17 @@ test('a long book goes across to a free account in parts, and keeps its place', 
       const again = await chat.copied()
       await chat.carry(again)
       await page.getByRole('button', { name: 'Paste the answer' }).click()
-      await expect(page.getByRole('alert')).toContainText('already added this answer')
+      await expect(dialog.getByRole('status')).toContainText('already added that answer')
+      await expect(page.getByRole('alert')).toHaveCount(0)
+      // An answer in the wrong layout comes with a message that puts it right.
+      await chat.carry('POINT: Onions need butter')
+      await page.getByRole('button', { name: 'Paste the answer' }).click()
+      await expect(page.getByRole('alert')).toContainText('left out the numbers')
+      await expect(dialog).toContainText('starts with: POINT: Onions')
+      await expect(page.getByRole('button', { name: 'Skip this part for now' })).toBeVisible()
+      await page.getByRole('button', { name: 'Copy the fix-it message' }).click()
+      await expect(page.getByRole('button', { name: 'Copied. Now go to ChatGPT' })).toBeVisible()
+      expect(await chat.copied()).toContain('exactly this layout')
       await dialog.getByRole('button', { name: 'Carry on later' }).click()
       await page.getByRole('button', { name: 'Continue' }).click()
     }

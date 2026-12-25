@@ -2,7 +2,8 @@ import type { Book, Chapter, ChatApp, EditSource, Passage, PasteJob, Repetition 
 import * as ai from './ai'
 import { live } from './duplicates'
 import { FriendlyError } from './importer'
-import { countWords, docParagraphs, docWords } from './text'
+import { toNode } from './schema'
+import { countWords, docParagraphs, docWords, locate } from './text'
 
 /*
  * Works with a free ChatGPT or Claude account. Neither company lets another app sign in to a
@@ -37,9 +38,13 @@ If nothing needs changing, write only NO CHANGES in the code block.`
 
 const PLACED_LAYOUT = EDIT_LAYOUT.replace('PARAGRAPH: the paragraph number', 'PARAGRAPH: chapter:paragraph, for example 2:14')
 
-const POINTS_LAYOUT = `${LAYOUT} One line per point:
+// The numbers come first, because chat apps tend to drop them from the end of a line.
+const POINTS_LAYOUT = `${LAYOUT} One line per point, with the paragraph numbers first, copied from the square brackets, then what those paragraphs say:
 
-POINT: what is said | the numbers in square brackets of every paragraph that says it, such as 2:14, 2:17`
+POINT: 2:14 | what paragraph 2:14 says
+POINT: 2:15, 2:17 | what paragraphs 2:15 and 2:17 both say
+
+Every line must start with POINT: and the numbers. The app cannot use a line without its numbers, so check that none are missing before you answer.`
 
 const MATCH_LAYOUT = `${LAYOUT} One line per match:
 
@@ -172,13 +177,16 @@ const checkRounds = (chapters: Chapter[]) => {
     throw new FriendlyError(`This is more than ${ROUNDS_LIMIT.toLocaleString()} words, which is too much to carry across by hand. Work on one chapter at a time, or connect a Claude key in Settings to read the whole book at once.`)
 }
 
+const readPrompts = (book: Book, chapters: Chapter[], all: Chapter[]) =>
+  unread(book, chapters).map((part) => `${ai.persona(book)}\n\n${partText(part, all)}\n\n${ai.POINTS_TASK}\n\n${POINTS_LAYOUT}`)
+
 export function repeatsJob(book: Book, all: Chapter[], only: Chapter | null): PasteJob {
   const chapters = only ? [only] : all
   if (total(chapters) <= PASTE_LIMIT) {
     return job('repeats', only?.id ?? null, [`${ai.persona(book)}\n\n${partText(chapters.map((chapter) => ({ chapter })), all)}\n\n${ai.REPEATS_TASK}\n\n${REPEAT_LAYOUT}`])
   }
   checkRounds(chapters)
-  const prompts = unread(book, chapters).map((part) => `${ai.persona(book)}\n\n${partText(part, all)}\n\n${ai.POINTS_TASK}\n\n${POINTS_LAYOUT}`)
+  const prompts = readPrompts(book, chapters, all)
   // The last two messages depend on the answers to these, so they are written later.
   const j: PasteJob = { ...job('repeats', only?.id ?? null, [...prompts, '', '']), round: 'read', order: all.map((c) => c.id) }
   return prompts.length ? j : toCompare(j, book.read ?? {}, all)
@@ -188,91 +196,185 @@ export function repeatsJob(book: Book, all: Chapter[], only: Chapter | null): Pa
 export function takePoints(j: PasteJob, answer: string, book: Book, all: Chapter[]): { job: PasteJob; read: Record<string, string[]> } {
   const prompt = j.prompts[j.at]!
   const found = lines(check(answer, prompt), ['POINT']).map((l) => l[1])
-  if (!found.length) throw new FriendlyError(/^\W*(MATCH|OVERALL|EDIT)\b/m.test(answer) ? OTHER : WRONG)
+  if (!found.length) throw /^\W*(MATCH|OVERALL|EDIT)\b/m.test(answer) ? new FriendlyError(OTHER) : new LayoutError(WRONG)
+  if (addedBefore(found, new Set(Object.values(book.read ?? {}).flat()))) throw new AlreadyAdded()
 
-  // Go by the words in the message itself, since the chapter may have been edited since.
-  const sent = new Map<string, string[]>()
-  const titles = new Map<number, string>()
-  const prints: { text: string; gists: string[] }[] = []
-  let chapter = 0
-  let full = false
-  for (const line of prompt.slice(prompt.indexOf('<manuscript>\n'), prompt.lastIndexOf('</manuscript>')).split('\n')) {
-    const c = /^<chapter number="(\d+)" title="(.*)">/.exec(line)
-    if (c) titles.set((chapter = Number(c[1])), c[2]!)
-    const p = /^\[(\d+:)?(\d+)\] (.*)$/.exec(line)
-    if (!p) {
-      // The rest of a paragraph with a line break in it.
-      if (prints.length && line && !line.startsWith('<')) prints.at(-1)!.text += `\n${line}`
-      continue
-    }
-    full ||= !!p[1]
-    const gists: string[] = []
-    sent.set(`${chapter}:${p[2]}`, gists)
-    prints.push({ text: p[3]!, gists })
-  }
-
-  const alone = titles.size === 1 ? [...titles.keys()][0]! : null
-  /** The chapter an answer means. Messages from before each paragraph carried both numbers could be misread. */
-  const chapterFor = (n: number) => {
-    if (full || titles.has(n)) return n
-    return [...titles].find(([, title]) => new RegExp(`\\b${n}\\b`).test(title))?.[0] ?? alone ?? n
-  }
-  let pointed = false
-  const used: string[] = []
+  const part = readPart(prompt)
+  const chapters = new Set(part.map((p) => p.chapter))
+  const loose: string[] = []
+  let elsewhere = 0
   for (const line of found) {
-    const { gist, places } = readPoint(line, alone)
-    pointed ||= places.length > 0
-    for (const [c, n] of places) {
-      const gists = sent.get(`${chapterFor(c)}:${n}`)
-      if (!gist || !gists || gists.includes(gist)) continue
-      gists.push(gist)
-      used.push(gist)
-    }
+    const { gist, places } = readPoint(line)
+    if (!gist) continue
+    const meant = places.flatMap(([c, n]) => {
+      const numbered = part.filter((p) => p.number === n && (c === null || c === p.chapter))
+      // A number without its chapter can fit several chapters, so go by the words.
+      return numbered.length > 1 ? best(gist, numbered, part) : numbered
+    })
+    if (!meant.length && places.some(([c]) => c !== null && !chapters.has(c))) elsewhere++
+    if (!meant.length) loose.push(gist)
+    for (const p of new Set(meant)) if (!p.gists.includes(gist)) p.gists.push(gist)
   }
-  if (!pointed) throw new FriendlyError('This answer does not say which paragraphs it means. In the chat, send: “Do that again, and end every POINT line with the paragraph numbers in square brackets.” Then copy the new answer.')
-  const known = new Set(Object.values(book.read ?? {}).flat())
-  if (addedBefore(found, known)) throw new FriendlyError(ALREADY)
-  if (!used.length) throw new FriendlyError(OTHER)
+  // Where the numbers are missing or wrong, the wording and the order still show what is meant.
+  const clear = !loose.length || inOrder(loose, part)
+  if (!clear && elsewhere > found.length / 2) throw new FriendlyError(OTHER)
+  if (!clear && loose.length > found.length / 4 && !j.asked) throw new LayoutError('ChatGPT left out the numbers that say which paragraphs it means.')
+  if (!part.some((p) => p.gists.length)) throw new LayoutError(WRONG)
 
   // Forget paragraphs that are no longer in the book.
   const now = new Set(all.flatMap((c) => docParagraphs(c.doc).map((p) => fingerprint(p.text))))
-  const read = Object.fromEntries([...Object.entries(book.read ?? {}), ...prints.map((p) => [fingerprint(p.text), p.gists] as const)].filter(([k]) => now.has(k)))
-  const next = { ...j, at: j.at + 1, copied: false }
-  return { read, job: next.at < j.prompts.length - 2 ? next : toCompare(next, read, all) }
+  const read = Object.fromEntries([...Object.entries(book.read ?? {}), ...part.map((p) => [fingerprint(p.text), p.gists] as const)].filter(([k]) => now.has(k)))
+  return { read, job: afterPart(j, read, all) }
+}
+
+function afterPart(j: PasteJob, read: Record<string, string[]>, all: Chapter[]): PasteJob {
+  const next = { ...j, at: j.at + 1, copied: false, asked: false }
+  return next.at < j.prompts.length - 2 ? next : toCompare(next, read, all)
+}
+
+interface Sent {
+  chapter: number
+  number: number
+  text: string
+  gists: string[]
+}
+
+/** The paragraphs a message holds. Its own words count, since the chapter may have been edited since. */
+function readPart(prompt: string): Sent[] {
+  const out: Sent[] = []
+  let chapter = 0
+  for (const line of prompt.slice(prompt.indexOf('<manuscript>\n'), prompt.lastIndexOf('</manuscript>')).split('\n')) {
+    const c = /^<chapter number="(\d+)"/.exec(line)
+    if (c) chapter = Number(c[1])
+    const p = /^\[(?:\d+:)?(\d+)\] (.*)$/.exec(line)
+    if (p) out.push({ chapter, number: Number(p[1]), text: p[2]!, gists: [] })
+    // The rest of a paragraph with a line break in it.
+    else if (out.length && line && !line.startsWith('<')) out.at(-1)!.text += `\n${line}`
+  }
+  return out
+}
+
+/** The start of each longer word, so "forgetting" and "forgotten" count as the same. */
+const stems = (text: string) => new Set((text.toLowerCase().match(/\p{L}{4,}/gu) ?? []).map((w) => w.slice(0, 5)))
+
+/** How well a summary fits each paragraph, from 0 to 1, by the unusual words they share. */
+function fits(gist: string, part: Sent[], all = part.map((p) => stems(p.text))) {
+  const words = [...stems(gist)].map((w) => ({ w, weight: Math.log((part.length + 1) / (all.filter((s) => s.has(w)).length + 1)) }))
+  const whole = words.reduce((n, x) => n + x.weight, 0) || 1
+  return all.map((s) => words.reduce((n, x) => n + (s.has(x.w) ? x.weight : 0), 0) / whole)
+}
+
+function best(gist: string, choices: Sent[], part: Sent[]) {
+  const score = fits(gist, part)
+  return [choices.reduce((a, b) => (score[part.indexOf(b)]! > score[part.indexOf(a)]! ? b : a))]
+}
+
+/**
+ * Places summaries that came without numbers. They are written in reading order, so this finds the
+ * path through the part that fits them best. Returns false, and places nothing, if they fit badly.
+ */
+function inOrder(gists: string[], part: Sent[]): boolean {
+  const all = part.map((p) => stems(p.text))
+  const score = gists.map((g) => fits(g, part, all))
+  const sum: number[][] = []
+  const from: number[][] = []
+  for (const [i, row] of score.entries()) {
+    sum.push([])
+    from.push([])
+    let top = 0
+    for (let k = 0; k < row.length; k++) {
+      if (i && sum[i - 1]![k]! > sum[i - 1]![top]!) top = k
+      sum[i]!.push(row[k]! + (i ? sum[i - 1]![top]! : 0))
+      from[i]!.push(top)
+    }
+  }
+  let k = sum.at(-1)!.reduce((a, x, i, l) => (x > l[a]! ? i : a), 0)
+  if (sum.at(-1)![k]! / gists.length < FITS) return false
+  for (let i = gists.length - 1; i >= 0; i--) {
+    if (score[i]![k]! > 0 && !part[k]!.gists.includes(gists[i]!)) part[k]!.gists.push(gists[i]!)
+    k = from[i]![k]!
+  }
+  return true
+}
+/** A real answer without its numbers scores about 0.4 here, and one about other pages far less. */
+const FITS = 0.2
+
+/** Goes on without an answer. That part is offered again the next time. */
+export function skipPart(j: PasteJob, book: Book, all: Chapter[]): PasteJob | null {
+  if (j.round === 'read') {
+    const next = afterPart(j, book.read ?? {}, all)
+    return next.round === 'compare' && next.points!.length < 2 ? null : next
+  }
+  const next = afterNotes(j, j.readerNotes!, book)
+  return next.at === j.prompts.length - 1 && !next.readerNotes!.length ? null : next
+}
+
+/** Writes the waiting messages of a long book again, so a book that is part way through gets the current wording. */
+export function renew(book: Book, all: Chapter[]): Book {
+  const j = book.paste
+  if (j?.round !== 'read' || j.prompts[j.at]!.endsWith(POINTS_LAYOUT)) return book
+  const only = all.find((c) => c.id === j.chapterId) ?? null
+  if (j.chapterId && !only) return book
+  const fresh = readPrompts(book, only ? [only] : all, all)
+  if (!fresh.length) return book
+  return { ...book, paste: { ...j, prompts: [...j.prompts.slice(0, j.at), ...fresh, '', ''], order: all.map((c) => c.id) } }
+}
+
+/** A message that asks the chat app to put its last answer right, or null where any layout will do. */
+export function followUp(j: PasteJob): string | null {
+  const layout =
+    j.round === 'read'
+      ? POINTS_LAYOUT
+      : j.round === 'compare'
+        ? MATCH_LAYOUT
+        : j.kind === 'repeats'
+          ? REPEAT_LAYOUT
+          : j.kind === 'opinion'
+            ? j.at === j.prompts.length - 1 && OPINION_LAYOUT
+            : j.kind === 'rewrite' || j.kind === 'discuss'
+              ? PLACED_LAYOUT
+              : j.kind === 'instructions' || j.kind === 'direction'
+                ? null
+                : EDIT_LAYOUT
+  return layout ? `My app could not read your last answer, because it is not laid out the way it needs. Please write the whole answer again from the message I sent before it, in exactly this layout.\n\n${layout}` : null
 }
 
 const addedBefore = (points: string[], known: Set<string>) => {
-  const gists = points.map((l) => readPoint(l, null).gist).filter(Boolean)
+  const gists = points.map((l) => readPoint(l).gist).filter(Boolean)
   return gists.length > 0 && gists.every((g) => known.has(g))
 }
 
-/** Reads "what is said | 2:14, 2:17", and the other ways a chat app may write it. */
-function readPoint(line: string, alone: number | null) {
-  // "chapter 2, paragraph 14" and "2:14-16" mean the same as 2:14 and 2:14, 2:15, 2:16.
+const PLACE = String.raw`(?:\d+\s*[:.]\s*)?\d+(?:\s*[-–—]\s*(?:\d+\s*:\s*)?\d+(?!\s*[:.]?\d))?`
+const NUMBERS_FIRST = new RegExp(String.raw`^[\s*[(]*(${PLACE}(?:[\s,;&*\][()]*(?:and\s+)?${PLACE})*)[\s*\])]*([|:.,–—-])?\s*(.*\p{L}.*)$`, 'u')
+
+/** Reads "2:14, 2:17 | what is said", and the other ways a chat app may write it. The chapter is null if left out. */
+function readPoint(line: string): { gist: string; places: [number | null, number][] } {
+  // "chapter 2, paragraph 14" means the same as 2:14.
   const text = line
-    .replace(/[：∶]/g, ':')
     .replace(/\bch(?:apter|\.)?\s*(\d+)\s*[,:;]?\s*(?:para(?:graph)?s?|p|¶)\.?\s*(\d+)/gi, '$1:$2')
+    .replace(/(?:\bpara(?:graph)?s?\.?|¶)\s*(?=\d)/gi, '')
+  const clean = (t: string) => t.replace(/^[\s*|]+|[\s*([|–—-]+$/g, '')
+  const head = NUMBERS_FIRST.exec(text)
+  // Without a chapter or a divider, a leading number may be part of the sentence.
+  if (head && (head[2] === '|' || /\d\s*:\s*\d/.test(head[1]!))) return { gist: clean(head[3]!), places: readPlaces(head[1]!) }
   const at = text.lastIndexOf('|')
-  const first = /[[(]?\s*\d+\s*:\s*\d+/.exec(text)
-  const cut = at >= 0 ? at : (first?.index ?? text.length)
-  const where = text.slice(cut)
-  const places: [number, number][] = []
-  let chapter = alone
+  const cut = at >= 0 ? at : (/[[(]?\s*\d+\s*:\s*\d+|[[(]\s*\d+[\d\s,]*[\])]\W*$/.exec(text)?.index ?? text.length)
+  return { gist: clean(text.slice(0, cut)), places: readPlaces(text.slice(cut)) }
+}
+
+function readPlaces(where: string) {
+  const places: [number | null, number][] = []
+  let chapter: number | null = null
   for (const m of where.matchAll(/(?:(\d+)\s*[:.]\s*)?(\d+)(?:\s*[-–—]\s*(?:\d+\s*:\s*)?(\d+))?/g)) {
     // In "2:14, 17" the second number belongs to the same chapter.
     if (m[1]) chapter = Number(m[1])
-    if (chapter === null) continue
     const from = Number(m[2])
+    // "2:14-16" is three paragraphs.
     const to = Math.min(Number(m[3] ?? from), from + 50)
     for (let n = from; n <= Math.max(from, to); n++) places.push([chapter, n])
   }
-  const clean = (t: string) => t.replace(/^[\s*]+|[\s*([|–—-]+$/g, '')
-  // Now and then the numbers come first.
-  const before = clean(text.slice(0, cut))
-  if (at >= 0 && !/[a-z]{3}/i.test(before)) return { gist: clean(text.slice(at + 1)), places: readPlaces(before) }
-  return { gist: before, places }
+  return places
 }
-const readPlaces = (s: string) => [...s.matchAll(/(\d+)\s*:\s*(\d+)/g)].map((m): [number, number] => [Number(m[1]), Number(m[2])])
 
 function toCompare(j: PasteJob, read: Record<string, string[]>, all: Chapter[]): PasteJob {
   const byGist = new Map<string, Passage[]>()
@@ -297,8 +399,9 @@ const opening = (text: string) => (text.length <= 200 ? text : text.slice(0, tex
 export function takeMatches(j: PasteJob, answer: string, book: Book, all: Chapter[]): PasteJob | null {
   const text = check(answer, j.prompts[j.at]!)
   const found = lines(text, ['MATCH'])
-  if (addedBefore(lines(text, ['POINT']).map((l) => l[1]), new Set(j.points!.map((p) => p.gist)))) throw new FriendlyError(ALREADY)
-  if (!found.length && !/no matches/i.test(text)) throw new FriendlyError(/^\W*(POINT|OVERALL)\b/m.test(text) ? OTHER : WRONG)
+  if (addedBefore(lines(text, ['POINT']).map((l) => l[1]), new Set(j.points!.map((p) => p.gist)))) throw new AlreadyAdded()
+  if (!found.length && !/no matches/i.test(text)) throw /^\W*(POINT|OVERALL)\b/m.test(text) ? new FriendlyError(OTHER) : new LayoutError(WRONG)
+  if (found.length && !found.some(([, v]) => (v.match(/\d+/g) ?? []).some((n) => j.points![Number(n) - 1]))) throw new LayoutError(WRONG)
   let room = PASTE_LIMIT
   let more = false
   const shown = new Map<Chapter, Set<number>>()
@@ -326,7 +429,7 @@ export function takeMatches(j: PasteJob, answer: string, book: Book, all: Chapte
   const chapters = all.filter((c) => shown.has(c))
   const manuscript = chapters.map((c) => ai.chapterText(c, j.order!.indexOf(c.id) + 1, shown.get(c), true)).join('\n\n')
   const prompt = `${ai.persona(book)}\n\n<manuscript>\n${manuscript}\n</manuscript>\n\n${ai.CHECK_TASK}\n\nThe likely matches, as chapter:paragraph:\n${matches.join('\n')}\n\n${REPEAT_LAYOUT}`
-  return { ...j, round: 'check', more, points: undefined, at: j.at + 1, copied: false, prompts: [...j.prompts.slice(0, -1), prompt] }
+  return { ...j, round: 'check', more, points: undefined, at: j.at + 1, copied: false, asked: false, prompts: [...j.prompts.slice(0, -1), prompt] }
 }
 
 /** The chapters as they were numbered when the messages were written. */
@@ -336,9 +439,12 @@ export const asSent = (j: PasteJob, all: Chapter[]): (Chapter | undefined)[] => 
 export function takeReaderNotes(j: PasteJob, answer: string, book: Book): PasteJob {
   const text = check(answer, j.prompts[j.at]!).replace(/^\s*```.*$/gm, '').trim()
   // Pasting the part before again is an easy slip.
-  if (countWords(text) < 15 || j.readerNotes!.includes(text)) throw new FriendlyError(j.readerNotes!.includes(text) ? ALREADY : WRONG)
-  const readerNotes = [...j.readerNotes!, text]
-  const next = { ...j, readerNotes, at: j.at + 1, copied: false }
+  if (countWords(text) < 15 || j.readerNotes!.includes(text)) throw j.readerNotes!.includes(text) ? new AlreadyAdded() : new LayoutError(WRONG)
+  return afterNotes(j, [...j.readerNotes!, text], book)
+}
+
+function afterNotes(j: PasteJob, readerNotes: string[], book: Book): PasteJob {
+  const next = { ...j, readerNotes, at: j.at + 1, copied: false, asked: false }
   if (next.at === j.prompts.length - 1) {
     const notes = readerNotes.map((n, i) => `<part number="${i + 1}">\n${n}\n</part>`).join('\n\n')
     const prompt = `${ai.persona(book)}\n\nYou have read this whole book, a part at a time. These are the notes you made:\n\n${notes}\n\n${ai.OPINION_TASK}\n\n${OPINION_LAYOUT}`
@@ -386,7 +492,7 @@ function lines(answer: string, labels: string[]): Line[] {
   // Copying can lose the line breaks, leaving every label on one line.
   if (answer.trim().split('\n').length < 3) answer = answer.replace(new RegExp(`\\s+(?=(?:${any})\\b(?:\\s*\\d*\\s*:|\\s+(?:${any})\\b))`, 'g'), '\n')
   const out: Line[] = []
-  for (const raw of answer.replace(/\r/g, '').split('\n')) {
+  for (const raw of answer.split('\n')) {
     if (/^\s*(```.*|-{3,})\s*$/.test(raw)) continue
     const m = start.exec(raw)
     if (m) out.push([m[1]!.toUpperCase(), (m[2] ?? '').trim()])
@@ -412,14 +518,32 @@ const unquote = (s: string) => {
   return /^(".*"|`.*`)$/s.test(t) && !/["`]/.test(t.slice(1, -1)) ? t.slice(1, -1) : t
 }
 
+/** The answer is there, but not laid out in a way the app can read. The chat app can put that right. */
+export class LayoutError extends FriendlyError {}
+
 const WRONG = 'That does not look like the answer. In the chat, wait until it has finished writing, then tap Copy under the answer and come back.'
 
-export const ALREADY = 'You have already added this answer, and it is saved. The app has moved on to the next message. Tap “Copy and open” above, paste that message into the chat, and copy the new answer.'
+/** Not a mistake worth an error: the answer is safe, and the next message is waiting. */
+export class AlreadyAdded extends FriendlyError {
+  constructor() {
+    super('That answer is already saved.')
+  }
+}
 const OTHER = 'This looks like the answer to a different message. Tap “Copy and open” again, send the new message in the chat, and copy the answer to that one.'
+
+/** Copying between apps can swap line endings and dividers for look-alikes, or add characters nobody can see. */
+const tidy = (s: string) =>
+  s
+    .replace(/\r\n?|[\u0085\u2028\u2029\v\f]/g, '\n')
+    .replace(/[\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff\u00ad]/g, '')
+    .replace(/[\uff5c\u2223\u2502\u01c0\u00a6]/g, '|')
+    .replace(/[\uff1a\u2236\ua789\u02d0\ufe55\u0589]/g, ':')
+    .replace(/[\u0660-\u0669\uff10-\uff19]/g, (d) => String(d.charCodeAt(0) & 15))
+    .trim()
 
 /** Catches the usual slips before anything is read from the answer. */
 function check(answer: string, prompt: string) {
-  const text = answer.trim()
+  const text = tidy(answer)
   if (!text) throw new FriendlyError('There is nothing to paste yet. In the chat, tap Copy under the answer, then come back.')
   if (text === prompt.trim() || text.includes(prompt.slice(0, 200)))
     throw new FriendlyError('That is the question, not the answer. In the chat, tap Copy under the answer, then come back.')
@@ -433,7 +557,7 @@ function parseEdits(answer: string, prompt: string) {
   const found = groups(lines(text, ['EDIT', 'PARAGRAPH', 'ORIGINAL', 'REPLACEMENT', 'KIND', 'WHY']), 'EDIT')
   if (!found.length) {
     if (/no changes/i.test(text)) return []
-    throw new FriendlyError(WRONG)
+    throw new LayoutError(WRONG)
   }
   return found.flatMap((g) => {
     const replacement = unquote(value(g, 'REPLACEMENT'))
@@ -465,9 +589,19 @@ export function readDuplicateEdits(answer: string, j: PasteJob, all: Chapter[], 
   return ai.toPlaced(all, f, edits)
 }
 
+/** Goes by the quoted words if the numbers beside them are missing or wrong, and the other way round. */
+function findQuote(all: (Chapter | undefined)[], chapter: number, paragraph: number, quote: string) {
+  const within = (c?: Chapter) => !!c && !!quote && !!locate(toNode(c.doc), quote, paragraph)
+  if (within(all[chapter - 1])) return { chapter, paragraph, quote }
+  const other = all.findIndex(within)
+  if (other >= 0) return { chapter: other + 1, paragraph, quote }
+  const text = all[chapter - 1] && docParagraphs(all[chapter - 1]!.doc)[paragraph - 1]?.text
+  return { chapter, paragraph, quote: text ? opening(text) : quote }
+}
+
 export function readRepeats(answer: string, prompt: string, all: (Chapter | undefined)[], only: Chapter | null) {
   const found = lines(check(answer, prompt), ['OVERALL', 'REPEAT', 'THEME', 'EXPLANATION', 'ADVICE', 'IMPORTANCE', 'PLACE'])
-  if (!value(found, 'OVERALL')) throw new FriendlyError(WRONG)
+  if (!value(found, 'OVERALL')) throw new LayoutError(WRONG)
   const findings = groups(found, 'REPEAT').map((g) => ({
     theme: value(g, 'THEME'),
     explanation: value(g, 'EXPLANATION'),
@@ -477,16 +611,19 @@ export function readRepeats(answer: string, prompt: string, all: (Chapter | unde
       .filter((l) => l[0] === 'PLACE')
       .map((l) => {
         const [where = '', quote = '', note = ''] = cells(l[1])
-        const [chapter, paragraph] = (where.match(/\d+/g) ?? []).map(Number)
-        return { chapter: chapter ?? 0, paragraph: paragraph ?? 0, quote: unquote(quote), note }
+        const [chapter = 0, paragraph = 0] = (where.match(/\d+/g) ?? []).map(Number)
+        return { ...findQuote(all, chapter, paragraph, unquote(quote)), note }
       }),
   }))
-  return ai.toRepetition({ overall: value(found, 'OVERALL'), findings }, all, only)
+  const report = ai.toRepetition({ overall: value(found, 'OVERALL'), findings }, all, only)
+  // Something was found, but not one place can be traced back to the book.
+  if (findings.length && !report.findings.length) throw new LayoutError(WRONG)
+  return report
 }
 
 export function readOpinion(answer: string, prompt: string, all: (Chapter | undefined)[]) {
   const found = lines(check(answer, prompt), ['OVERVIEW', 'STRENGTH', 'PRIORITY', 'CHAPTER'])
-  if (!value(found, 'OVERVIEW')) throw new FriendlyError(WRONG)
+  if (!value(found, 'OVERVIEW')) throw new LayoutError(WRONG)
   const every = (label: string) => found.filter((l) => l[0] === label).map((l) => l[1])
   return ai.toOpinion(
     {

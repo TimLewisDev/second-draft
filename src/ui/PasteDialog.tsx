@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { CHAT_APPS, PASTE_LIMIT } from '../lib/paste'
+import { AlreadyAdded, CHAT_APPS, followUp, LayoutError, PASTE_LIMIT } from '../lib/paste'
 import type { ChatApp, PasteJob } from '../types'
 import { Dialog, Icon } from './common'
 
@@ -42,6 +42,10 @@ export function CopyAndOpen({ text, app, onCopied, className = 'primary big' }: 
   )
 }
 
+/** The start of a pasted answer, with characters that cannot be seen spelled out. */
+const peek = (text: string) =>
+  text.trim().slice(0, 140).replace(/[\p{Cf}\p{Cc}\p{Zl}\p{Zp}]/gu, (c) => (c === '\n' ? ' ' : `‹${c.codePointAt(0)!.toString(16)}›`))
+
 interface Props {
   job: PasteJob
   app: ChatApp
@@ -49,12 +53,17 @@ interface Props {
   onCopied: (copied: boolean) => void
   /** Throws an error with a friendly message when the answer cannot be used. */
   onAnswer: (text: string) => void
+  onAsked: () => void
+  onSkip: () => void
   onClose: () => void
   onCancel: () => void
 }
 
-export function PasteDialog({ job, app, onApp, onCopied, onAnswer, onClose, onCancel }: Props) {
+export function PasteDialog({ job, app, onApp, onCopied, onAnswer, onAsked, onSkip, onClose, onCancel }: Props) {
   const [error, setError] = useState('')
+  const [fix, setFix] = useState<'offer' | 'copied' | 'failed' | null>(null)
+  const [had, setHad] = useState(false)
+  const [arrived, setArrived] = useState('')
   const [typing, setTyping] = useState(false)
   const { name } = CHAT_APPS[app]
   const other: ChatApp = app === 'chatgpt' ? 'claude' : 'chatgpt'
@@ -70,19 +79,32 @@ export function PasteDialog({ job, app, onApp, onCopied, onAnswer, onClose, onCa
           : long
             ? `A free account reads about ${PASTE_LIMIT.toLocaleString()} words at a time, so your book goes across in parts. Take a break whenever you like. Your place is kept.`
             : `Your chapter is long, so it goes across in ${parts} parts. You can stop after any of them.`
+  const mend = followUp(job)
   const saved = useRef<HTMLParagraphElement>(null)
   useEffect(() => {
     saved.current?.scrollIntoView({ block: 'center' })
     setError('')
+    setFix(null)
+    setHad(false)
     setTyping(false)
   }, [job.at])
+  useEffect(() => {
+    if (had) saved.current?.scrollIntoView({ block: 'center' })
+  }, [had, job.copied])
 
   const use = (text: string) => {
     setError('')
     try {
       onAnswer(text)
     } catch (e) {
+      setFix(null)
+      if (e instanceof AlreadyAdded) {
+        setHad(true)
+        return onCopied(false)
+      }
       setError((e as Error).message)
+      setArrived(peek(text))
+      setFix(e instanceof LayoutError ? 'offer' : null)
     }
   }
   const paste = async () => {
@@ -106,9 +128,9 @@ export function PasteDialog({ job, app, onApp, onCopied, onAnswer, onClose, onCa
           <span className="quiet">{about}</span>
         </div>
       )}
-      {job.at > 0 && !job.copied && (
+      {(job.at > 0 || had) && !job.copied && (
         <p className="saved" role="status" ref={saved}>
-          <strong>Got it. That answer is saved.</strong> Now do the same with {long ? 'message' : 'part'} {job.at + 1}, which is a new message.
+          <strong>{had ? 'You have already added that answer, and it is saved.' : 'Got it. That answer is saved.'}</strong> Now do the same with {long ? 'message' : 'part'} {job.at + 1}, which is a new message.
         </p>
       )}
       <ol className="steps">
@@ -146,8 +168,35 @@ export function PasteDialog({ job, app, onApp, onCopied, onAnswer, onClose, onCa
           )}
           {error && (
             <p className="error" role="alert">
-              {error}
+              {error.replaceAll('ChatGPT', name)}
             </p>
+          )}
+          {fix && mend && (
+            <div className="mend">
+              <p className="quiet">What arrived starts with: {arrived}</p>
+              <h4>{name} can put this right</h4>
+              <p>
+                Copy this short message. Go back to <strong>the same chat</strong>, paste it and send it. Then copy the new answer and tap <strong>Paste the answer</strong> again.
+              </p>
+              <button
+                className="primary"
+                onClick={() => {
+                  navigator.clipboard.writeText(mend).then(
+                    () => setFix('copied'),
+                    () => setFix('failed'),
+                  )
+                  onAsked()
+                }}
+              >
+                <Icon name="copy" /> {fix === 'copied' ? `Copied. Now go to ${name}` : 'Copy the fix-it message'}
+              </button>
+              {fix === 'failed' && <textarea aria-label="The fix-it message" readOnly rows={4} value={mend} onFocus={(e) => e.target.select()} />}
+              {long && (job.round === 'read' || (!job.round && job.at + 1 < parts)) && (
+                <button className="link" onClick={onSkip}>
+                  Skip this part for now
+                </button>
+              )}
+            </div>
           )}
         </li>
       </ol>
