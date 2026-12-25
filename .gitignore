@@ -1,0 +1,13 @@
+node_modules
+dist
+test-results
+playwright-report
+*.local
+.env*
+# Manuscripts and backups never belong in this public repository.
+*.docx
+*.doc
+*.pages
+*.rtf
+*.pdf
+*.seconddraft.json
