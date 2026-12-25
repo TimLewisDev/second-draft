@@ -349,6 +349,12 @@ test('a long book goes across to a free account in parts, and keeps its place', 
     await page.getByRole('button', { name: 'Paste the answer' }).click()
     if (i === 1) {
       await expect(dialog.getByText('Message 2 of')).toBeVisible()
+      await expect(dialog.getByRole('status')).toContainText('That answer is saved')
+      // Pasting the first answer a second time is an easy slip.
+      const again = await chat.copied()
+      await chat.carry(again)
+      await page.getByRole('button', { name: 'Paste the answer' }).click()
+      await expect(page.getByRole('alert')).toContainText('already added this answer')
       await dialog.getByRole('button', { name: 'Carry on later' }).click()
       await page.getByRole('button', { name: 'Continue' }).click()
     }

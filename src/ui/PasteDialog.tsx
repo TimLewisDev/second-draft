@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { CHAT_APPS, PASTE_LIMIT } from '../lib/paste'
 import type { ChatApp, PasteJob } from '../types'
 import { Dialog, Icon } from './common'
@@ -70,7 +70,9 @@ export function PasteDialog({ job, app, onApp, onCopied, onAnswer, onClose, onCa
           : long
             ? `A free account reads about ${PASTE_LIMIT.toLocaleString()} words at a time, so your book goes across in parts. Take a break whenever you like. Your place is kept.`
             : `Your chapter is long, so it goes across in ${parts} parts. You can stop after any of them.`
+  const saved = useRef<HTMLParagraphElement>(null)
   useEffect(() => {
+    saved.current?.scrollIntoView({ block: 'center' })
     setError('')
     setTyping(false)
   }, [job.at])
@@ -104,9 +106,14 @@ export function PasteDialog({ job, app, onApp, onCopied, onAnswer, onClose, onCa
           <span className="quiet">{about}</span>
         </div>
       )}
+      {job.at > 0 && !job.copied && (
+        <p className="saved" role="status" ref={saved}>
+          <strong>Got it. That answer is saved.</strong> Now do the same with {long ? 'message' : 'part'} {job.at + 1}, which is a new message.
+        </p>
+      )}
       <ol className="steps">
         <li className={job.copied ? 'done' : 'now'}>
-          <h3>Copy the message</h3>
+          <h3>{parts > 1 ? `Copy ${long ? 'message' : 'part'} ${job.at + 1}` : 'Copy the message'}</h3>
           <p>{job.kind === 'instructions' ? `It asks ${name} what it remembers about how you like your writing edited.` : `We have written it for you, with your words inside.`}</p>
           <CopyAndOpen text={job.prompts[job.at]!} app={app} onCopied={() => onCopied(true)} className={job.copied ? 'big' : 'primary big'} />
           <button className="link" onClick={() => onApp(other)}>

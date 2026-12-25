@@ -100,13 +100,14 @@ test('a long book is read in parts, compared, then checked in full', () => {
   while (j.round === 'read') {
     // Each part's answer names the paragraphs in that part only.
     const answer = [...j.prompts[j.at]!.matchAll(/^\[(\d):(\d+)\] C/gm)].map((m) => `POINT: Gist ${m[1]}-${m[2]} | ${m[1]}:${m[2]}`).join('\n')
-    if (first) expect(() => takePoints(j, first, current, big)).toThrow(/a different message/)
+    if (first) expect(() => takePoints(j, first, current, big)).toThrow(/already added/)
     first ||= answer
     const r = takePoints(j, answer, current, big)
     current = { ...current, read: r.read }
     j = r.job
   }
   expect(j.points).toHaveLength(40)
+  expect(() => takeMatches(j, first, current, big)).toThrow(/already added/)
   expect(j.prompts[j.at]).toContain('22. Gist 2-2')
   expect(takeMatches(j, 'NO MATCHES', current, big)).toBeNull()
 
@@ -145,7 +146,7 @@ test('an opinion on a long book is built from notes on each part', () => {
   expect(j.prompts).toHaveLength(opinionMessages(big))
   const notes = (n: number) => `Note ${n}. ` + 'It works well here and there. '.repeat(5)
   for (let n = 1; j.at < j.prompts.length - 1; n++) {
-    if (n > 1) expect(() => takeReaderNotes(j, notes(n - 1), book)).toThrow(/a different message/)
+    if (n > 1) expect(() => takeReaderNotes(j, notes(n - 1), book)).toThrow(/already added/)
     j = takeReaderNotes(j, notes(n), book)
   }
   expect(j.prompts.at(-1)).toContain('Note 1.')
@@ -188,4 +189,14 @@ test('understands the ways a chat app may write its points', () => {
   // Sent before paragraphs carried both numbers, for a book that opens with a foreword.
   const old = { ...j, prompts: j.prompts.map((x) => x.replace(/<chapter number="1" title="[^"]*">/, '<chapter number="2" title="Chapter 1: Home">').replace(/^\[\d+:/gm, '[')) }
   expect(gists('POINT: He left home | 1:1', old)).toEqual(['He left home'])
+})
+
+test('a paragraph can make several points, and a point can span chapters', () => {
+  const small = [make('1', ...Array.from({ length: 25 }, (_, i) => `A${i} ${'word '.repeat(30)}`)), make('2', ...Array.from({ length: 41 }, (_, i) => `B${i} ${'word '.repeat(60)}`)), make('3', ...Array.from({ length: 40 }, (_, i) => `C${i} ${'word '.repeat(90)}`))]
+  const first = 'POINT: Rain; it always returns. | 1:1, 1:2, 1:12, 2:38\nPOINT: Boats need care. | 1:12, 1:16, 2:38\nPOINT: The sea is ALL. | 1:25, 2:20, 2:21, 2:29'
+  let r = takePoints(repeatsJob(book, small, null), first, book, small)
+  const b = { ...book, read: r.read }
+  while (r.job.round === 'read') r = takePoints(r.job, `POINT: Rain again ${r.job.at}. | ${/^\[(3:\d+)\]/m.exec(r.job.prompts[r.job.at]!)![1]}`, { ...b, read: r.read }, small)
+  const last = takeMatches(r.job, 'MATCH: 1, 2', b, small)!
+  expect(last.prompts.at(-1)).toContain('- 1:1, 1:2, 1:12, 2:38, 1:16')
 })

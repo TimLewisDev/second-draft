@@ -231,13 +231,19 @@ export function takePoints(j: PasteJob, answer: string, book: Book, all: Chapter
   }
   if (!pointed) throw new FriendlyError('This answer does not say which paragraphs it means. In the chat, send: “Do that again, and end every POINT line with the paragraph numbers in square brackets.” Then copy the new answer.')
   const known = new Set(Object.values(book.read ?? {}).flat())
-  if (!used.length || used.every((g) => known.has(g))) throw new FriendlyError(OTHER)
+  if (addedBefore(found, known)) throw new FriendlyError(ALREADY)
+  if (!used.length) throw new FriendlyError(OTHER)
 
   // Forget paragraphs that are no longer in the book.
   const now = new Set(all.flatMap((c) => docParagraphs(c.doc).map((p) => fingerprint(p.text))))
   const read = Object.fromEntries([...Object.entries(book.read ?? {}), ...prints.map((p) => [fingerprint(p.text), p.gists] as const)].filter(([k]) => now.has(k)))
   const next = { ...j, at: j.at + 1, copied: false }
   return { read, job: next.at < j.prompts.length - 2 ? next : toCompare(next, read, all) }
+}
+
+const addedBefore = (points: string[], known: Set<string>) => {
+  const gists = points.map((l) => readPoint(l, null).gist).filter(Boolean)
+  return gists.length > 0 && gists.every((g) => known.has(g))
 }
 
 /** Reads "what is said | 2:14, 2:17", and the other ways a chat app may write it. */
@@ -269,18 +275,17 @@ function readPoint(line: string, alone: number | null) {
 const readPlaces = (s: string) => [...s.matchAll(/(\d+)\s*:\s*(\d+)/g)].map((m): [number, number] => [Number(m[1]), Number(m[2])])
 
 function toCompare(j: PasteJob, read: Record<string, string[]>, all: Chapter[]): PasteJob {
-  const points: NonNullable<PasteJob['points']> = []
+  const byGist = new Map<string, Passage[]>()
   for (const c of all) {
     if (j.chapterId && c.id !== j.chapterId) continue
-    const byGist = new Map<string, Passage[]>()
     for (const p of docParagraphs(c.doc)) {
       for (const gist of read[fingerprint(p.text)] ?? []) {
         if (!byGist.has(gist)) byGist.set(gist, [])
         byGist.get(gist)!.push({ chapterId: c.id, paragraph: p.number, quote: opening(p.text), note: gist })
       }
     }
-    for (const [gist, passages] of byGist) points.push({ gist, passages })
   }
+  const points = [...byGist].map(([gist, passages]) => ({ gist, passages }))
   const list = points.map((p, i) => `${i + 1}. ${p.gist}${p.passages.length > 1 ? ` (said in ${p.passages.length} paragraphs)` : ''}`).join('\n')
   const prompt = `${ai.MATCH_TASK} A point that is already said in several paragraphs can be a match by itself.\n\n<points>\n${list}\n</points>\n\n${MATCH_LAYOUT}`
   return { ...j, round: 'compare', points, prompts: [...j.prompts.slice(0, -2), prompt, ''] }
@@ -292,6 +297,7 @@ const opening = (text: string) => (text.length <= 200 ? text : text.slice(0, tex
 export function takeMatches(j: PasteJob, answer: string, book: Book, all: Chapter[]): PasteJob | null {
   const text = check(answer, j.prompts[j.at]!)
   const found = lines(text, ['MATCH'])
+  if (addedBefore(lines(text, ['POINT']).map((l) => l[1]), new Set(j.points!.map((p) => p.gist)))) throw new FriendlyError(ALREADY)
   if (!found.length && !/no matches/i.test(text)) throw new FriendlyError(/^\W*(POINT|OVERALL)\b/m.test(text) ? OTHER : WRONG)
   let room = PASTE_LIMIT
   let more = false
@@ -330,7 +336,7 @@ export const asSent = (j: PasteJob, all: Chapter[]): (Chapter | undefined)[] => 
 export function takeReaderNotes(j: PasteJob, answer: string, book: Book): PasteJob {
   const text = check(answer, j.prompts[j.at]!).replace(/^\s*```.*$/gm, '').trim()
   // Pasting the part before again is an easy slip.
-  if (countWords(text) < 15 || text === j.readerNotes!.at(-1)) throw new FriendlyError(text === j.readerNotes!.at(-1) ? OTHER : WRONG)
+  if (countWords(text) < 15 || j.readerNotes!.includes(text)) throw new FriendlyError(j.readerNotes!.includes(text) ? ALREADY : WRONG)
   const readerNotes = [...j.readerNotes!, text]
   const next = { ...j, readerNotes, at: j.at + 1, copied: false }
   if (next.at === j.prompts.length - 1) {
@@ -408,6 +414,7 @@ const unquote = (s: string) => {
 
 const WRONG = 'That does not look like the answer. In the chat, wait until it has finished writing, then tap Copy under the answer and come back.'
 
+export const ALREADY = 'You have already added this answer, and it is saved. The app has moved on to the next message. Tap “Copy and open” above, paste that message into the chat, and copy the new answer.'
 const OTHER = 'This looks like the answer to a different message. Tap “Copy and open” again, send the new message in the chat, and copy the answer to that one.'
 
 /** Catches the usual slips before anything is read from the answer. */

@@ -383,6 +383,8 @@ export function BookView(props: Props) {
     } else {
       const found = paste.readEdits(text, prompt, target!, job.kind)
       const { kind } = job
+      const had = (f: Suggestion) => target!.suggestions.some((s) => s.original === f.original && s.replacement === f.replacement)
+      if (job.at > 0 && found.length && found.every(had)) throw new FriendlyError(paste.ALREADY)
       if (job.at === 0 && kind !== 'request') updateChapter(target!.id, (c) => ({ suggestions: c.suggestions.filter((s) => s.source !== kind || s.status === 'skipped') }))
       addSuggestions(target!.id, found)
       const total = job.found + found.length
