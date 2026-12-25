@@ -53,10 +53,14 @@ The manuscript is given with chapter numbers and paragraph numbers in square bra
 
 Book title: ${book.title || 'Untitled'}${book.author ? `\nAuthor: ${book.author}` : ''}${book.notes.trim() ? `\n\nThe author's editorial direction for this book. Follow it in everything you suggest, even where you would choose differently:\n${book.notes.trim()}` : ''}`
 
-export const chapterText = (chapter: Chapter, number: number, only?: Set<number>) =>
+/**
+ * `full` numbers each paragraph as chapter:paragraph, for answers that have to point across chapters.
+ * Otherwise a file's second chapter, titled "Chapter 1" after a foreword, gets called 1 in the answer.
+ */
+export const chapterText = (chapter: Chapter, number: number, only?: Set<number>, full = false) =>
   `<chapter number="${number}" title="${chapter.title.replace(/[<>"]/g, '')}">\n${docParagraphs(chapter.doc)
     .filter((p) => p.text.trim() && (!only || only.has(p.number)))
-    .map((p) => `[${p.number}] ${p.text}`)
+    .map((p) => `[${full ? `${number}:` : ''}${p.number}] ${p.text}`)
     .join('\n')}\n</chapter>`
 
 export const manuscript = (chapters: Chapter[], numbers: number[], only?: Set<number>) =>

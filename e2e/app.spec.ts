@@ -345,7 +345,7 @@ test('a long book goes across to a free account in parts, and keeps its place', 
   expect(count).toBeGreaterThan(3)
   for (let i = 1; i <= count - 2; i++) {
     expect((await step())[0]).toBe(i)
-    await chat.carry((prompt) => [...prompt.matchAll(/^\[(\d+)\] Scene (\d)-(\d+)/gm)].map((m) => `POINT: Scene ${m[2]}-${m[3]} | ${m[2]}:${m[1]}`).join('\n'))
+    await chat.carry((prompt) => [...prompt.matchAll(/^\[(\d+:\d+)\] (Scene \d-\d+)/gm)].map((m) => `POINT: ${m[2]} | ${m[1]}`).join('\n'))
     await page.getByRole('button', { name: 'Paste the answer' }).click()
     if (i === 1) {
       await expect(dialog.getByText('Message 2 of')).toBeVisible()

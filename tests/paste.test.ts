@@ -99,8 +99,8 @@ test('a long book is read in parts, compared, then checked in full', () => {
   let first = ''
   while (j.round === 'read') {
     // Each part's answer names the paragraphs in that part only.
-    const answer = [...j.prompts[j.at]!.matchAll(/^\[(\d+)\] C(\d)P/gm)].map((m) => `POINT: Gist ${m[2]}-${m[1]} | ${m[2]}:${m[1]}`).join('\n')
-    if (first) expect(() => takePoints(j, first, current, big)).toThrow(/does not look like/)
+    const answer = [...j.prompts[j.at]!.matchAll(/^\[(\d):(\d+)\] C/gm)].map((m) => `POINT: Gist ${m[1]}-${m[2]} | ${m[1]}:${m[2]}`).join('\n')
+    if (first) expect(() => takePoints(j, first, current, big)).toThrow(/a different message/)
     first ||= answer
     const r = takePoints(j, answer, current, big)
     current = { ...current, read: r.read }
@@ -127,7 +127,7 @@ test('a long book is read in parts, compared, then checked in full', () => {
   const edited = [big[0]!, make('2', ...Array.from({ length: 20 }, (_, i) => words(i === 4 ? 'New' : `C2P${i + 1}`)))]
   const again = repeatsJob(current, edited, null)
   expect(again.prompts).toHaveLength(3)
-  expect(again.prompts[0]).toContain('[5] New')
+  expect(again.prompts[0]).toContain('[2:5] New')
   expect(again.prompts[0]).not.toContain('C2P4')
 })
 
@@ -145,7 +145,7 @@ test('an opinion on a long book is built from notes on each part', () => {
   expect(j.prompts).toHaveLength(opinionMessages(big))
   const notes = (n: number) => `Note ${n}. ` + 'It works well here and there. '.repeat(5)
   for (let n = 1; j.at < j.prompts.length - 1; n++) {
-    if (n > 1) expect(() => takeReaderNotes(j, notes(n - 1), book)).toThrow(/does not look like/)
+    if (n > 1) expect(() => takeReaderNotes(j, notes(n - 1), book)).toThrow(/a different message/)
     j = takeReaderNotes(j, notes(n), book)
   }
   expect(j.prompts.at(-1)).toContain('Note 1.')
@@ -158,4 +158,34 @@ test('a duplicate can be talked over and its changes read back', () => {
   expect(j.prompts[0]).toContain('write it up')
   const [placed] = readDuplicateEdits('EDIT\nPARAGRAPH: 2:1\nORIGINAL: He could not stand it.\nREPLACEMENT: (delete)\nKIND: repetition\nWHY: Said before.', j, [two, one], f)
   expect(placed).toMatchObject({ chapterId: '2', found: [{ paragraph: 1, replacement: '', findingId: 'f' }] })
+})
+
+test('understands the ways a chat app may write its points', () => {
+  const j = repeatsJob(book, big, null)
+  const gists = (answer: string, job = j) => {
+    const r = takePoints(job, answer, book, big)
+    return Object.values(r.read).flat().sort()
+  }
+  const three = ['He left home', 'It rained', 'She stayed']
+  for (const answer of [
+    'POINT: He left home | 1:1\nPOINT: She stayed | 1:2, 1:4\nPOINT: It rained | 1:3',
+    '**POINT 1:** He left home | [1:1]\n\n**POINT 2:** She stayed | [1:2]\n\n**POINT 3:** It rained | [1:3]',
+    '- POINT: He left home (1:1)\n- POINT: She stayed (1:2)\n- POINT: It rained (1:3)',
+    'POINT: He left home — 1:1\nPOINT: She stayed — 1:2\nPOINT: It rained — 1:3',
+    'POINT: He left home\n1:1\nPOINT: She stayed\n1:2\nPOINT: It rained\n1:3',
+    'POINT: He left home | Chapter 1, paragraph 1\nPOINT: She stayed | Chapter 1, paragraph 2\nPOINT: It rained | Ch 1 para 3',
+    'POINT: He left home | 1:1 POINT: She stayed | 1:2 POINT: It rained | 1:3',
+    'POINT: 1:1 | He left home\nPOINT: 1:2 | She stayed\nPOINT: 1:3 | It rained',
+    'POINT: He left home | 1\nPOINT: She stayed | 2\nPOINT: It rained | 3',
+  ]) {
+    expect([...new Set(gists(answer))], answer).toEqual(three)
+  }
+  expect(gists('POINT: Two years pass in 1990 | 1:2-4, 6')).toEqual(Array(4).fill('Two years pass in 1990'))
+  expect(() => gists('POINT: He left home\nPOINT: She stayed')).toThrow(/which paragraphs/)
+  expect(() => gists('MATCH: 1, 2')).toThrow(/different message/)
+  expect(() => gists('POINT: He left home | 9:1')).toThrow(/different message/)
+
+  // Sent before paragraphs carried both numbers, for a book that opens with a foreword.
+  const old = { ...j, prompts: j.prompts.map((x) => x.replace(/<chapter number="1" title="[^"]*">/, '<chapter number="2" title="Chapter 1: Home">').replace(/^\[\d+:/gm, '[')) }
+  expect(gists('POINT: He left home | 1:1', old)).toEqual(['He left home'])
 })
