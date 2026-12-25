@@ -191,7 +191,8 @@ test('the book can be saved for Pages', async ({ page }) => {
   await page.getByRole('button', { name: 'Save or share' }).click()
   const download = page.waitForEvent('download')
   await page.getByRole('button', { name: 'Save for Pages or Word' }).click()
-  expect((await download).suggestedFilename()).toBe('The Clock Shed (sample).docx')
+  // WebKit on Linux puts underscores in place of spaces.
+  expect((await download).suggestedFilename().replaceAll('_', ' ')).toBe('The Clock Shed (sample).docx')
 })
 
 /** Stands in for ChatGPT: a page where the copied message can be checked and an answer copied. */
